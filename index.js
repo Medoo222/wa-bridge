@@ -189,6 +189,22 @@ async function askGemini(jid, parts, ctx = {}) {
       }
     }
   }
+  if (!d) {
+    try {
+      const plain = { ...body }
+      delete plain.tools
+      for (const model of models) {
+        try {
+          const r3 = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_KEY}`, {
+            method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(plain)
+          })
+          if (!r3.ok) continue
+          const d3 = await r3.json()
+          if (d3?.candidates?.[0]?.content?.parts?.length) { d = d3; log('GEMINI_OK_PLAIN', { model }); break }
+        } catch {}
+      }
+    } catch (e) { log('GEMINI_PLAIN_FAILED', e.message) }
+  }
   if (!d) return null
   const text = d?.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('').trim()
   if (!text) { log('GEMINI_EMPTY', JSON.stringify(d).slice(0, 200)); return null }
