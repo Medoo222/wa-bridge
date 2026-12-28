@@ -171,12 +171,14 @@ async function startSocket() {
         const isSelfChat = !!selfJid && jidNormalizedUser(jid) === selfJid
         const msg = m.message || {}
         const text = msg.conversation || msg.extendedTextMessage?.text || ''
+        st.lastMsg = { at: new Date().toISOString(), type: ev.type, fromMe: !!m.key?.fromMe, jid, selfChat: isSelfChat, len: text.length, replied: false }
         log('MSG', { type: ev.type, fromMe: !!m.key?.fromMe, selfChat: isSelfChat, len: text.length })
         if (!SELF_CHAT_REPLY || !isSelfChat) continue
         if (sentIds.has(m.key?.id) || text === REPLY_TEXT || !text) continue
         const sent = await sock.sendMessage(jid, { text: REPLY_TEXT })
         if (sent?.key?.id) sentIds.add(sent.key.id)
         st.repliesSent++
+        if (st.lastMsg) st.lastMsg.replied = true
         log('REPLY_SENT_SELF_CHAT')
       } catch (e) { log('MSG_HANDLER_ERROR', e.message) }
     }
