@@ -2,7 +2,6 @@ import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
 import pino from 'pino'
-import { createClient } from 'redis'
 import {
   makeWASocket, useMultiFileAuthState, DisconnectReason,
   Browsers, fetchLatestBaileysVersion, jidNormalizedUser
@@ -11,9 +10,10 @@ import {
 const PORT = Number(process.env.PORT || 3000)
 const PHONE = (process.env.PHONE || '').replace(/\D/g, '')
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || ''
-const REDIS_URL = process.env.REDIS_URL || ''
+const GH_TOKEN = process.env.GITHUB_TOKEN || ''
+const GH_REPO = process.env.GITHUB_REPO || ''
+const AUTH_PATH = process.env.AUTH_PATH || 'auth.json'
 const AUTH_DIR = process.env.AUTH_DIR || '/tmp/wa-auth'
-const AUTH_KEY = 'wa-bridge:auth'
 const SELF_CHAT_REPLY = process.env.SELF_CHAT_REPLY !== 'false'
 const REPLY_TEXT = process.env.REPLY_TEXT || 'المساعد متصل ✅ — وصلت رسالتك.'
 
@@ -22,54 +22,77 @@ const sentIds = new Set()
 const st = {
   connection: 'starting', qrSeen: false, registered: false, user: null,
   lastCode: null, codeAt: null, pairRequests: 0, lastError: null,
-  startedAt: new Date().toISOString(), msgsSeen: 0, repliesSent: 0, storeReady: false
+  startedAt: new Date().toISOString(), msgsSeen: 0, repliesSent: 0,
+  storeReady: false, lastSave: null, lastSaveError: null
 }
 
 function log(...a) {
   console.log(new Date().toISOString(), ...a.map(x => (typeof x === 'string' ? x : JSON.stringify(x))))
 }
 
-let redis = null
-async function initStore() {
-  if (!REDIS_URL) return
-  try {
-    redis = createClient({ url: REDIS_URL })
-    redis.on('error', e => log('REDIS_ERROR', e.message))
-    await redis.connect()
-    st.storeReady = true
-    log('REDIS_CONNECTED')
-  } catch (e) { log('REDIS_CONNECT_FAILED', e.message); redis = null }
+const GH_API = 'https://api.github.com'
+function ghHeaders() {
+  return {
+    authorization: `Bearer ${GH_TOKEN}`,
+    accept: 'application/vnd.github+json',
+    'user-agent': 'wa-bridge',
+    'content-type': 'application/json'
+  }
 }
 
-function listAuthFiles() {
-  try { return fs.readdirSync(AUTH_DIR).filter(f => f.endsWith('.json')) } catch { return [] }
+async function ghGet() {
+  const r = await fetch(`${GH_API}/repos/${GH_REPO}/contents/${AUTH_PATH}`, { headers: ghHeaders() })
+  if (r.status === 404) return null
+  if (!r.ok) throw new Error(`GET ${r.status}`)
+  return r.json()
 }
 
+async function ghPut(contentStr, sha) {
+  const body = { message: `auth ${new Date().toISOString()}`, content: Buffer.from(contentStr).toString('base64') }
+  if (sha) body.sha = sha
+  const r = await fetch(`${GH_API}/repos/${GH_REPO}/contents/${AUTH_PATH}`, {
+    method: 'PUT', headers: ghHeaders(), body: JSON.stringify(body)
+  })
+  if (!r.ok) throw new Error(`PUT ${r.status} ${(await r.text()).slice(0, 120)}`)
+  return r.json()
+}
+
+let remoteSha = null
 async function restoreAuth() {
   fs.mkdirSync(AUTH_DIR, { recursive: true })
-  if (!redis) return
+  if (!GH_TOKEN || !GH_REPO) return
   try {
-    const all = await redis.hGetAll(AUTH_KEY)
-    const names = Object.keys(all || {})
-    for (const n of names) fs.writeFileSync(path.join(AUTH_DIR, n), all[n])
-    log('AUTH_RESTORED', { files: names.length, hasCreds: names.includes('creds.json') })
-  } catch (e) { log('AUTH_RESTORE_FAILED', e.message) }
+    const cur = await ghGet()
+    if (!cur) { st.storeReady = true; log('AUTH_STORE_EMPTY'); return }
+    remoteSha = cur.sha
+    const data = JSON.parse(Buffer.from(cur.content, 'base64').toString('utf8'))
+    for (const [name, body] of Object.entries(data.files || {})) fs.writeFileSync(path.join(AUTH_DIR, name), body)
+    st.storeReady = true
+    log('AUTH_RESTORED', { files: Object.keys(data.files || {}).length })
+  } catch (e) { st.lastSaveError = e.message; log('AUTH_RESTORE_FAILED', e.message) }
 }
 
 let saveTimer = null
+let saving = false
 function scheduleAuthSave() {
-  if (!redis || saveTimer) return
+  if (!GH_TOKEN || !GH_REPO || saveTimer) return
   saveTimer = setTimeout(async () => {
     saveTimer = null
+    if (saving) { scheduleAuthSave(); return }
+    saving = true
     try {
-      const files = listAuthFiles()
-      if (!files.length) return
-      const payload = {}
-      for (const f of files) payload[f] = fs.readFileSync(path.join(AUTH_DIR, f), 'utf8')
-      await redis.hSet(AUTH_KEY, payload)
-      log('AUTH_SAVED', { files: files.length })
-    } catch (e) { log('AUTH_SAVE_FAILED', e.message) }
-  }, 1500)
+      const files = {}
+      for (const f of fs.readdirSync(AUTH_DIR).filter(f => f.endsWith('.json'))) {
+        files[f] = fs.readFileSync(path.join(AUTH_DIR, f), 'utf8')
+      }
+      if (!Object.keys(files).length) return
+      const res = await ghPut(JSON.stringify({ files }), remoteSha)
+      remoteSha = res?.content?.sha || remoteSha
+      st.lastSave = new Date().toISOString()
+      log('AUTH_SAVED', { files: Object.keys(files).length })
+    } catch (e) { st.lastSaveError = e.message; log('AUTH_SAVE_FAILED', e.message) }
+    finally { saving = false }
+  }, 4000)
 }
 
 let sock = null
@@ -167,7 +190,6 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, '0.0.0.0', () => log('SERVER_LISTENING', { port: PORT, phone: PHONE ? 'set' : 'missing' }))
 
 ;(async () => {
-  await initStore()
   await restoreAuth()
   await startSocket()
 })().catch(e => log('START_FAILED', e.message))
