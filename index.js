@@ -16,7 +16,8 @@ const AUTH_PATH = process.env.AUTH_PATH || 'auth.json'
 const AUTH_DIR = process.env.AUTH_DIR || '/tmp/wa-auth'
 const SELF_CHAT_REPLY = process.env.SELF_CHAT_REPLY !== 'false'
 const GEMINI_KEY = process.env.GEMINI_API_KEY || ''
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash'
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3-flash-preview'
+const GEMINI_FALLBACKS = ['gemini-3-flash-preview', 'gemini-3.5-flash', 'gemini-flash-latest']
 const SYSTEM_PROMPT = process.env.SYSTEM_PROMPT || `انت مساعد محمود الشخصي على واتساب. اتكلم بالمصري العامي، ودود ومختصر، وساعده بجد في اللي يطلبه. متقولش انك بوت ومتتكلمش عن نفسك كتقنية. لو مش متأكد من حاجة قول مش متأكد. متردش على حد غير محمود.`
 const REPLY_TEXT = process.env.REPLY_TEXT || 'المساعد متصل ✅ — وصلت رسالتك.'
 const histories = new Map()
@@ -125,11 +126,19 @@ async function askGemini(jid, parts) {
     contents: trimmed,
     generationConfig: { temperature: 0.7, maxOutputTokens: 800 }
   }
-  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_KEY}`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
-  })
-  if (!r.ok) { log('GEMINI_HTTP_ERROR', { status: r.status, body: (await r.text()).slice(0, 200) }); return null }
-  const d = await r.json()
+  const models = [GEMINI_MODEL, ...GEMINI_FALLBACKS].filter((m, i, a) => a.indexOf(m) === i)
+  let d = null
+  for (const model of models) {
+    try {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_KEY}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+      })
+      if (!r.ok) { log('GEMINI_HTTP_ERROR', { model, status: r.status, body: (await r.text()).slice(0, 160) }); continue }
+      d = await r.json()
+      if (d?.candidates?.[0]?.content?.parts?.length) { log('GEMINI_OK', { model }); break }
+    } catch (e) { log('GEMINI_FETCH_FAILED', { model, msg: e.message }) }
+  }
+  if (!d) return null
   const text = d?.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('').trim()
   if (!text) { log('GEMINI_EMPTY', JSON.stringify(d).slice(0, 200)); return null }
   hist.push({ role: 'model', parts: [{ text }] })
