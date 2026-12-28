@@ -8,7 +8,7 @@ import {
 } from 'baileys'
 
 const PORT = Number(process.env.PORT || 3000)
-const PHONE = (process.env.PHONE || '').replace(/\D/g, '')
+let PHONE = (process.env.PHONE || '').replace(/\D/g, '')
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || ''
 const GH_TOKEN = process.env.GITHUB_TOKEN || ''
 const GH_REPO = process.env.GITHUB_REPO || ''
@@ -21,7 +21,7 @@ const logger = pino({ level: 'silent' })
 const sentIds = new Set()
 const st = {
   connection: 'starting', qrSeen: false, registered: false, user: null,
-  lastCode: null, codeAt: null, pairRequests: 0, lastError: null,
+  lastCode: null, codeAt: null, pairRequests: 0, lastError: null, phone: PHONE,
   startedAt: new Date().toISOString(), msgsSeen: 0, repliesSent: 0,
   storeReady: false, lastSave: null, lastSaveError: null
 }
@@ -117,6 +117,7 @@ async function requestCode() {
   if (sock.authState.creds.registered) return { alreadyLinked: true, user: st.user }
   st.pairRequests++
   const code = await sock.requestPairingCode(PHONE)
+  st.phone = PHONE
   st.lastCode = code
   st.codeAt = new Date().toISOString()
   log('PAIRING_CODE_REQUESTED', { attempt: st.pairRequests })
@@ -182,6 +183,13 @@ const server = http.createServer(async (req, res) => {
     if (!ADMIN_TOKEN || auth !== ADMIN_TOKEN) return json(401, { error: 'unauthorized' })
     if (url.pathname === '/status') return json(200, st)
     if (url.pathname === '/pair' && req.method === 'POST') return json(200, await requestCode())
+    if (url.pathname === '/number' && req.method === 'POST') {
+      const q = (url.searchParams.get('phone') || '').replace(/\D/g, '')
+      if (q.length < 10) return json(400, { error: 'bad phone' })
+      PHONE = q; st.phone = q
+      log('PHONE_SET', { digits: q.length })
+      return json(200, { phone: PHONE })
+    }
     if (url.pathname === '/reset' && req.method === 'POST') {
       try { sock?.end?.(undefined) } catch {}
       sock = null; st.qrSeen = false; st.registered = false; st.user = null
