@@ -117,6 +117,26 @@ async function downloadAudio(msg) {
   } catch (e) { log('AUDIO_DOWNLOAD_FAILED', e.message); return null }
 }
 
+function stripTags(h) {
+  return (h || '').replace(/<[^>]+>/g, ' ').replace(/&amp;/g, '&').replace(/&#x27;/g, "'").replace(/&quot;/g, '"').replace(/\s+/g, ' ').trim()
+}
+
+async function webSearch(q) {
+  try {
+    const r = await fetch('https://html.duckduckgo.com/html/?q=' + encodeURIComponent(q), {
+      headers: { 'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36' }
+    })
+    if (!r.ok) { log('WEB_SEARCH_HTTP', r.status); return [] }
+    const html = await r.text()
+    const out = []
+    const re = /<a[^>]+class="result__a"[^>]*>([\s\S]*?)<\/a>[\s\S]*?class="result__snippet"[^>]*>([\s\S]*?)<\/a>/g
+    let m
+    while ((m = re.exec(html)) && out.length < 4) out.push({ title: stripTags(m[1]), snippet: stripTags(m[2]) })
+    log('WEB_SEARCH_OK', { n: out.length })
+    return out
+  } catch (e) { log('WEB_SEARCH_FAILED', e.message); return [] }
+}
+
 async function askGemini(jid, parts, ctx = {}) {
   if (!GEMINI_KEY) return null
   const hist = histories.get(jid) || []
@@ -145,6 +165,28 @@ async function askGemini(jid, parts, ctx = {}) {
       d = await r.json()
       if (d?.candidates?.[0]?.content?.parts?.length) { log('GEMINI_OK', { model }); break }
     } catch (e) { log('GEMINI_FETCH_FAILED', { model, msg: e.message }) }
+  }
+  if (!d) {
+    const userText = (parts.find(p => p.text) || {}).text || ''
+    if (userText) {
+      const results = await webSearch(userText)
+      if (results.length) {
+        const ctxText = 'نتايج بحث ويب حديثة (النهاردة) استخدمها في الرد واذكر إن المعلومة من النت النهاردة:\n' +
+          results.map((r, i) => `${i + 1}) ${r.title}: ${r.snippet}`).join('\n')
+        body.contents = [{ role: 'user', parts: [{ text: ctxText + '\n\nسؤال المستخدم: ' + userText }] }]
+        delete body.tools
+        for (const model of models) {
+          try {
+            const r2 = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_KEY}`, {
+              method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+            })
+            if (!r2.ok) continue
+            const d2 = await r2.json()
+            if (d2?.candidates?.[0]?.content?.parts?.length) { d = d2; log('GEMINI_OK_WITH_WEB', { model }); break }
+          } catch {}
+        }
+      }
+    }
   }
   if (!d) return null
   const text = d?.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('').trim()
