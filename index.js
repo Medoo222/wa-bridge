@@ -18,7 +18,7 @@ const SELF_CHAT_REPLY = process.env.SELF_CHAT_REPLY !== 'false'
 const GEMINI_KEY = process.env.GEMINI_API_KEY || ''
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3-flash-preview'
 const GEMINI_FALLBACKS = ['gemini-3-flash-preview', 'gemini-3.5-flash', 'gemini-flash-latest']
-const SYSTEM_PROMPT = process.env.SYSTEM_PROMPT || `انت مساعد ذكي شغال على رقم الواتساب ده. متدعيش ابدا انك صاحب الرقم. اتكلم بالمصري العامي، ودود ومختصر، وساعد بجد في اللي يتطلب. خاطب اللي بيكلمك باسمه اللي هيتقالك. لو الاسم مش معروف اسأله اسمه الأول بلطف. لو دي أول مرة تكلمه، عرّف نفسك في جملة قصيرة انك مساعد ذكي على الرقم ده. متتكلمش عن نفسك كتقنية ومتقولش انك موديل. لو مش متأكد من حاجة قول مش متأكد.`
+const SYSTEM_PROMPT = process.env.SYSTEM_PROMPT || `انت مساعد ذكي شغال على رقم الواتساب ده. متدعيش ابدا انك صاحب الرقم. اتكلم بالمصري العامي، ودود ومختصر، وساعد بجد في اللي يتطلب. خاطب اللي بيكلمك باسمه اللي هيتقالك. لو الاسم مش معروف اسأله اسمه الأول بلطف. لو دي أول مرة تكلمه، عرّف نفسك في جملة قصيرة انك مساعد ذكي على الرقم ده. متتكلمش عن نفسك كتقنية ومتقولش انك موديل. لو مش متأكد من حاجة قول مش متأكد. لو السؤال عن معلومة متغيرة (سعر، سعر صرف، خبر، موعد، نتيجة مباراة، طقس)، ابحث في النت الأول واذكر إن الرقم/المعلومة دي النهاردة بتاريخ النهاردة، ومتقولش رقم قديم من غير ما تقول إنك مش متأكد.`
 const REPLY_TEXT = process.env.REPLY_TEXT || 'المساعد متصل ✅ — وصلت رسالتك.'
 const histories = new Map()
 const seenChats = new Set()
@@ -131,7 +131,8 @@ async function askGemini(jid, parts, ctx = {}) {
   const body = {
     system_instruction: { parts: [{ text: sysText }] },
     contents: trimmed,
-    generationConfig: { temperature: 0.7, maxOutputTokens: 800 }
+    generationConfig: { temperature: 0.7, maxOutputTokens: 800 },
+    tools: [{ google_search: {} }]
   }
   const models = [GEMINI_MODEL, ...GEMINI_FALLBACKS].filter((m, i, a) => a.indexOf(m) === i)
   let d = null
@@ -283,6 +284,13 @@ const server = http.createServer(async (req, res) => {
       replyJids.add(norm); replyJids.add(norm.split('@')[0])
       log('REPLY_JID_ADDED', { jid: norm })
       return json(200, { replyJids: [...replyJids] })
+    }
+    if (url.pathname === '/ask') {
+      const q = url.searchParams.get('q') || ''
+      if (!q) return json(400, { error: 'q required' })
+      const t0 = Date.now()
+      const answer = await askGemini('probe', [{ text: q }], { name: '', isFirst: false, owner: true })
+      return json(200, { q, answer, ms: Date.now() - t0 })
     }
     if (url.pathname === '/contacts') {
       return json(200, { count: Object.keys(contactMap).length, contacts: Object.values(contactMap).slice(0, 300) })
