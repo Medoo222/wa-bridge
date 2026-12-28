@@ -107,7 +107,11 @@ function waitForQr(ms) {
 }
 
 async function requestCode() {
-  if (!sock) await startSocket()
+  if (!sock || st.connection === 'closed') {
+    try { sock?.end?.(undefined) } catch {}
+    sock = null; st.qrSeen = false
+    await startSocket()
+  }
   const ok = await waitForQr(45000)
   if (!ok) throw new Error('socket did not reach QR state in time')
   if (sock.authState.creds.registered) return { alreadyLinked: true, user: st.user }
@@ -129,6 +133,7 @@ async function startSocket() {
     markOnlineOnConnect: false,
     syncFullHistory: false,
     generateHighQualityLinkPreview: false,
+    qrTimeout: 300000,
     getMessage: async () => undefined
   })
   sock.ev.on('creds.update', () => { saveCreds(); scheduleAuthSave() })
