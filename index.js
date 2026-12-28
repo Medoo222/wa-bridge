@@ -19,6 +19,7 @@ const REPLY_TEXT = process.env.REPLY_TEXT || 'المساعد متصل ✅ — و
 
 const logger = pino({ level: 'silent' })
 const sentIds = new Set()
+const replyJids = new Set((process.env.REPLY_JIDS || '').split(',').map(x => x.trim()).filter(Boolean))
 const contactMap = {}
 const st = {
   connection: 'starting', qrSeen: false, registered: false, user: null,
@@ -173,7 +174,8 @@ async function startSocket() {
         const text = msg.conversation || msg.extendedTextMessage?.text || ''
         st.lastMsg = { at: new Date().toISOString(), type: ev.type, fromMe: !!m.key?.fromMe, jid, selfChat: isSelfChat, len: text.length, replied: false }
         log('MSG', { type: ev.type, fromMe: !!m.key?.fromMe, selfChat: isSelfChat, len: text.length })
-        if (!SELF_CHAT_REPLY || !isSelfChat) continue
+        const isAllowed = isSelfChat || replyJids.has(jidNormalizedUser(jid)) || replyJids.has((jid || '').split('@')[0])
+        if (!SELF_CHAT_REPLY || !isAllowed) continue
         if (sentIds.has(m.key?.id) || text === REPLY_TEXT || !text) continue
         const sent = await sock.sendMessage(jid, { text: REPLY_TEXT })
         if (sent?.key?.id) sentIds.add(sent.key.id)
@@ -194,6 +196,14 @@ const server = http.createServer(async (req, res) => {
     if (!ADMIN_TOKEN || auth !== ADMIN_TOKEN) return json(401, { error: 'unauthorized' })
     if (url.pathname === '/status') return json(200, st)
     if (url.pathname === '/pair' && req.method === 'POST') return json(200, await requestCode())
+    if (url.pathname === '/replyto' && req.method === 'POST') {
+      const j = (url.searchParams.get('jid') || '').trim()
+      if (!j) return json(400, { error: 'jid required' })
+      const norm = j.includes('@') ? jidNormalizedUser(j) : j.replace(/\D/g, '') + '@s.whatsapp.net'
+      replyJids.add(norm); replyJids.add(norm.split('@')[0])
+      log('REPLY_JID_ADDED', { jid: norm })
+      return json(200, { replyJids: [...replyJids] })
+    }
     if (url.pathname === '/contacts') {
       return json(200, { count: Object.keys(contactMap).length, contacts: Object.values(contactMap).slice(0, 300) })
     }
