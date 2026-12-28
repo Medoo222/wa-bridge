@@ -15,7 +15,11 @@ const GH_REPO = process.env.GITHUB_REPO || ''
 const AUTH_PATH = process.env.AUTH_PATH || 'auth.json'
 const AUTH_DIR = process.env.AUTH_DIR || '/tmp/wa-auth'
 const SELF_CHAT_REPLY = process.env.SELF_CHAT_REPLY !== 'false'
+const GEMINI_KEY = process.env.GEMINI_API_KEY || ''
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash'
+const SYSTEM_PROMPT = process.env.SYSTEM_PROMPT || `انت مساعد محمود الشخصي على واتساب. اتكلم بالمصري العامي، ودود ومختصر، وساعده بجد في اللي يطلبه. متقولش انك بوت ومتتكلمش عن نفسك كتقنية. لو مش متأكد من حاجة قول مش متأكد. متردش على حد غير محمود.`
 const REPLY_TEXT = process.env.REPLY_TEXT || 'المساعد متصل ✅ — وصلت رسالتك.'
+const histories = new Map()
 
 const logger = pino({ level: 'silent' })
 const sentIds = new Set()
@@ -25,7 +29,7 @@ const st = {
   connection: 'starting', qrSeen: false, registered: false, user: null,
   lastCode: null, codeAt: null, pairRequests: 0, lastError: null, phone: PHONE,
   startedAt: new Date().toISOString(), msgsSeen: 0, repliesSent: 0,
-  storeReady: false, lastSave: null, lastSaveError: null
+  storeReady: false, lastSave: null, lastSaveError: null, ai: !!GEMINI_KEY
 }
 
 function log(...a) {
@@ -95,6 +99,41 @@ function scheduleAuthSave() {
     } catch (e) { st.lastSaveError = e.message; log('AUTH_SAVE_FAILED', e.message) }
     finally { saving = false }
   }, 4000)
+}
+
+async function downloadAudio(msg) {
+  try {
+    const { downloadContentFromMessage } = await import('baileys')
+    const audio = msg.audioMessage
+    if (!audio) return null
+    const stream = await downloadContentFromMessage(audio, 'audio')
+    const chunks = []
+    for await (const c of stream) chunks.push(c)
+    const buf = Buffer.concat(chunks)
+    return { base64: buf.toString('base64'), mimeType: audio.mimetype || 'audio/ogg' }
+  } catch (e) { log('AUDIO_DOWNLOAD_FAILED', e.message); return null }
+}
+
+async function askGemini(jid, parts) {
+  if (!GEMINI_KEY) return null
+  const hist = histories.get(jid) || []
+  hist.push({ role: 'user', parts })
+  const trimmed = hist.slice(-20)
+  const body = {
+    system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
+    contents: trimmed,
+    generationConfig: { temperature: 0.7, maxOutputTokens: 800 }
+  }
+  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_KEY}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+  })
+  if (!r.ok) { log('GEMINI_HTTP_ERROR', { status: r.status, body: (await r.text()).slice(0, 200) }); return null }
+  const d = await r.json()
+  const text = d?.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('').trim()
+  if (!text) { log('GEMINI_EMPTY', JSON.stringify(d).slice(0, 200)); return null }
+  hist.push({ role: 'model', parts: [{ text }] })
+  histories.set(jid, hist.slice(-20))
+  return text
 }
 
 let sock = null
@@ -180,8 +219,20 @@ async function startSocket() {
         log('MSG', { type: ev.type, fromMe: !!m.key?.fromMe, selfChat: isSelfChat, len: text.length })
         const isAllowed = isSelfChat || replyJids.has(jidNormalizedUser(jid)) || replyJids.has((jid || '').split('@')[0]) || (pnJid && (replyJids.has(jidNormalizedUser(pnJid)) || replyJids.has(pnJid.split('@')[0])))
         if (!SELF_CHAT_REPLY || !isAllowed) continue
-        if (sentIds.has(m.key?.id) || text === REPLY_TEXT || !text) continue
-        const sent = await sock.sendMessage(jid, { text: REPLY_TEXT })
+        const hasAudio = !!msg.audioMessage
+        if (sentIds.has(m.key?.id) || text === REPLY_TEXT || (!text && !hasAudio)) continue
+        const parts = []
+        if (text) parts.push({ text })
+        if (msg.audioMessage) {
+          const a = await downloadAudio(msg)
+          if (a) parts.push({ inline_data: { mime_type: a.mimeType, data: a.base64 } })
+          else parts.push({ text: '(رسالة صوتية مش قادر أسمعها)' })
+        }
+        if (!parts.length) parts.push({ text: '(رسالة مش نصية)' })
+        let reply = null
+        try { reply = await askGemini(jid, parts) } catch (e) { log('GEMINI_CALL_FAILED', e.message) }
+        if (!reply) reply = REPLY_TEXT
+        const sent = await sock.sendMessage(jid, { text: reply })
         if (sent?.key?.id) sentIds.add(sent.key.id)
         st.repliesSent++
         if (st.lastMsg) st.lastMsg.replied = true
