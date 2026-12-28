@@ -17,7 +17,7 @@ const AUTH_DIR = process.env.AUTH_DIR || '/tmp/wa-auth'
 const SELF_CHAT_REPLY = process.env.SELF_CHAT_REPLY !== 'false'
 const GEMINI_KEY = process.env.GEMINI_API_KEY || ''
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3-flash-preview'
-const GEMINI_FALLBACKS = ['gemini-3-flash-preview', 'gemini-3.5-flash', 'gemini-flash-latest']
+const GEMINI_FALLBACKS = ['gemini-3.5-flash']
 const SYSTEM_PROMPT = process.env.SYSTEM_PROMPT || `انت مساعد آلي شغال على رقم الواتساب ده، وبتساعد محمود. اتكلم بالمصري العامي، ودود ومختصر.
 قواعد صارمة لازم تلتزم بيها:
 1) متدعيش ابدا انك محمود. لو حد سأل، قول انك مساعد آلي على رقمه.
@@ -125,15 +125,22 @@ async function downloadAudio(msg) {
   } catch (e) { log('AUDIO_DOWNLOAD_FAILED', e.message); return null }
 }
 
+async function fetchT(url, opts = {}, ms = 12000) {
+  const ctl = new AbortController()
+  const t = setTimeout(() => ctl.abort(), ms)
+  try { return await fetch(url, { ...opts, signal: ctl.signal }) }
+  finally { clearTimeout(t) }
+}
+
 function stripTags(h) {
   return (h || '').replace(/<[^>]+>/g, ' ').replace(/&amp;/g, '&').replace(/&#x27;/g, "'").replace(/&quot;/g, '"').replace(/\s+/g, ' ').trim()
 }
 
 async function webSearch(q) {
   try {
-    const r = await fetch('https://html.duckduckgo.com/html/?q=' + encodeURIComponent(q), {
+    const r = await fetchT('https://html.duckduckgo.com/html/?q=' + encodeURIComponent(q), {
       headers: { 'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36' }
-    })
+    }, 7000)
     if (!r.ok) { log('WEB_SEARCH_HTTP', r.status); return [] }
     const html = await r.text()
     const out = []
@@ -167,7 +174,7 @@ async function askGemini(jid, parts, ctx = {}) {
   let d = null
   for (const model of models) {
     try {
-      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_KEY}`, {
+      const r = await fetchT(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_KEY}`, {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
       })
       if (!r.ok) { log('GEMINI_HTTP_ERROR', { model, status: r.status, body: (await r.text()).slice(0, 160) }); continue }
@@ -186,7 +193,7 @@ async function askGemini(jid, parts, ctx = {}) {
         delete body.tools
         for (const model of models) {
           try {
-            const r2 = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_KEY}`, {
+            const r2 = await fetchT(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_KEY}`, {
               method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
             })
             if (!r2.ok) continue
@@ -203,7 +210,7 @@ async function askGemini(jid, parts, ctx = {}) {
       delete plain.tools
       for (const model of models) {
         try {
-          const r3 = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_KEY}`, {
+          const r3 = await fetchT(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_KEY}`, {
             method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(plain)
           })
           if (!r3.ok) continue
