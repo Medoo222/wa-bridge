@@ -18,9 +18,10 @@ const SELF_CHAT_REPLY = process.env.SELF_CHAT_REPLY !== 'false'
 const GEMINI_KEY = process.env.GEMINI_API_KEY || ''
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3-flash-preview'
 const GEMINI_FALLBACKS = ['gemini-3-flash-preview', 'gemini-3.5-flash', 'gemini-flash-latest']
-const SYSTEM_PROMPT = process.env.SYSTEM_PROMPT || `انت مساعد محمود الشخصي على واتساب. اتكلم بالمصري العامي، ودود ومختصر، وساعده بجد في اللي يطلبه. متقولش انك بوت ومتتكلمش عن نفسك كتقنية. لو مش متأكد من حاجة قول مش متأكد. متردش على حد غير محمود.`
+const SYSTEM_PROMPT = process.env.SYSTEM_PROMPT || `انت مساعد ذكي شغال على رقم الواتساب ده. متدعيش ابدا انك صاحب الرقم. اتكلم بالمصري العامي، ودود ومختصر، وساعد بجد في اللي يتطلب. خاطب اللي بيكلمك باسمه اللي هيتقالك. لو الاسم مش معروف اسأله اسمه الأول بلطف. لو دي أول مرة تكلمه، عرّف نفسك في جملة قصيرة انك مساعد ذكي على الرقم ده. متتكلمش عن نفسك كتقنية ومتقولش انك موديل. لو مش متأكد من حاجة قول مش متأكد.`
 const REPLY_TEXT = process.env.REPLY_TEXT || 'المساعد متصل ✅ — وصلت رسالتك.'
 const histories = new Map()
+const seenChats = new Set()
 
 const logger = pino({ level: 'silent' })
 const sentIds = new Set()
@@ -116,13 +117,19 @@ async function downloadAudio(msg) {
   } catch (e) { log('AUDIO_DOWNLOAD_FAILED', e.message); return null }
 }
 
-async function askGemini(jid, parts) {
+async function askGemini(jid, parts, ctx = {}) {
   if (!GEMINI_KEY) return null
   const hist = histories.get(jid) || []
   hist.push({ role: 'user', parts })
   const trimmed = hist.slice(-20)
+  const ctxLines = []
+  if (ctx.name) ctxLines.push(`اللي بيكلمك اسمه: ${ctx.name}`)
+  else ctxLines.push('انت مش عارف اسم اللي بيكلمك، اسأله اسمه الأول بلطف لو مناسب.')
+  if (ctx.isFirst) ctxLines.push('دي أول رسالة بينكم، عرّف نفسك بجملة قصيرة انك مساعد ذكي على الرقم ده.')
+  if (ctx.owner) ctxLines.push('ده صاحب الرقم نفسه، كلمه عادي كمساعده الشخصي من غير تعريفي.')
+  const sysText = SYSTEM_PROMPT + '\n' + ctxLines.join('\n')
   const body = {
-    system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
+    system_instruction: { parts: [{ text: sysText }] },
     contents: trimmed,
     generationConfig: { temperature: 0.7, maxOutputTokens: 800 }
   }
@@ -227,10 +234,13 @@ async function startSocket() {
         } catch (e) { log('LID_RESOLVE_FAILED', e.message) }
         st.lastMsg = { at: new Date().toISOString(), type: ev.type, fromMe: !!m.key?.fromMe, jid, pnJid, selfChat: isSelfChat, len: text.length, keys: Object.keys(msg), replied: false }
         log('MSG', { type: ev.type, fromMe: !!m.key?.fromMe, selfChat: isSelfChat, len: text.length })
-        const isAllowed = isSelfChat || replyJids.has(jidNormalizedUser(jid)) || replyJids.has((jid || '').split('@')[0]) || (pnJid && (replyJids.has(jidNormalizedUser(pnJid)) || replyJids.has(pnJid.split('@')[0])))
+        const isGroup = /@g\.us$/.test(jid) || /@broadcast$/.test(jid) || /@newsletter$/.test(jid) || jid === 'status@broadcast'
+        const isOwner = isSelfChat || replyJids.has(jidNormalizedUser(jid)) || replyJids.has((jid || '').split('@')[0]) || (pnJid && (replyJids.has(jidNormalizedUser(pnJid)) || replyJids.has(pnJid.split('@')[0])))
+        const isAllowed = !isGroup && jid
         if (!SELF_CHAT_REPLY || !isAllowed) continue
         const hasAudio = !!msg.audioMessage
-        if (sentIds.has(m.key?.id) || text === REPLY_TEXT || (!text && !hasAudio)) continue
+        const hasOther = !!(msg.imageMessage || msg.stickerMessage || msg.videoMessage)
+        if (sentIds.has(m.key?.id) || text === REPLY_TEXT || (!text && !hasAudio && !hasOther)) continue
         const parts = []
         if (text) parts.push({ text })
         if (msg.audioMessage) {
@@ -238,9 +248,14 @@ async function startSocket() {
           if (a) parts.push({ inline_data: { mime_type: a.mimeType, data: a.base64 } })
           else parts.push({ text: '(رسالة صوتية مش قادر أسمعها)' })
         }
+        if (msg.imageMessage) parts.push({ text: '(بعتنى صورة)' })
+        if (msg.stickerMessage) parts.push({ text: '(بعتنى استيكر)' })
         if (!parts.length) parts.push({ text: '(رسالة مش نصية)' })
+        const senderName = (m.pushName || contactMap[jid]?.name || '').trim()
+        const firstTime = !seenChats.has(jid)
         let reply = null
-        try { reply = await askGemini(jid, parts) } catch (e) { log('GEMINI_CALL_FAILED', e.message) }
+        try { reply = await askGemini(jid, parts, { name: senderName, isFirst: firstTime, owner: isOwner }) } catch (e) { log('GEMINI_CALL_FAILED', e.message) }
+        seenChats.add(jid)
         if (!reply) reply = REPLY_TEXT
         const sent = await sock.sendMessage(jid, { text: reply })
         if (sent?.key?.id) sentIds.add(sent.key.id)
