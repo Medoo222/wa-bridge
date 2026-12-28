@@ -182,6 +182,26 @@ const server = http.createServer(async (req, res) => {
     if (!ADMIN_TOKEN || auth !== ADMIN_TOKEN) return json(401, { error: 'unauthorized' })
     if (url.pathname === '/status') return json(200, st)
     if (url.pathname === '/pair' && req.method === 'POST') return json(200, await requestCode())
+    if (url.pathname === '/reset' && req.method === 'POST') {
+      try { sock?.end?.(undefined) } catch {}
+      sock = null; st.qrSeen = false; st.registered = false; st.user = null
+      try { for (const f of fs.readdirSync(AUTH_DIR)) { try { fs.unlinkSync(path.join(AUTH_DIR, f)) } catch {} } } catch {}
+      if (GH_TOKEN && GH_REPO) {
+        try {
+          const cur = await ghGet()
+          if (cur) {
+            await fetch(`${GH_API}/repos/${GH_REPO}/contents/${AUTH_PATH}`, {
+              method: 'DELETE', headers: ghHeaders(),
+              body: JSON.stringify({ message: 'reset auth state', sha: cur.sha })
+            })
+          }
+          remoteSha = null
+        } catch (e) { log('RESET_REMOTE_FAILED', e.message) }
+      }
+      await startSocket()
+      log('AUTH_RESET')
+      return json(200, { reset: true })
+    }
     if (url.pathname === '/restart' && req.method === 'POST') {
       try { sock?.end?.(undefined) } catch {}
       sock = null; st.qrSeen = false
