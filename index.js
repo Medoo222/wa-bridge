@@ -192,6 +192,13 @@ const server = http.createServer(async (req, res) => {
   } catch (e) { log('HTTP_ERROR', e.message); return json(500, { error: e.message }) }
 })
 
+// self-ping: Render's free tier spins a service down after ~15 min without inbound HTTP,
+// which would drop the WhatsApp socket. A request to our own public URL counts as inbound.
+const SELF_URL = process.env.SELF_URL || 'https://wa-bridge-eqz4.onrender.com'
+setInterval(() => {
+  fetch(`${SELF_URL}/health`).then(r => r.text()).catch(e => log('SELF_PING_FAILED', e.message))
+}, 5 * 60 * 1000)
+
 server.listen(PORT, '0.0.0.0', () => log('SERVER_LISTENING', { port: PORT, phone: PHONE ? 'set' : 'missing' }))
 
 ;(async () => {
