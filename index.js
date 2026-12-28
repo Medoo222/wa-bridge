@@ -19,6 +19,7 @@ const REPLY_TEXT = process.env.REPLY_TEXT || 'المساعد متصل ✅ — و
 
 const logger = pino({ level: 'silent' })
 const sentIds = new Set()
+const contactMap = {}
 const st = {
   connection: 'starting', qrSeen: false, registered: false, user: null,
   lastCode: null, codeAt: null, pairRequests: 0, lastError: null, phone: PHONE,
@@ -138,6 +139,14 @@ async function startSocket() {
     getMessage: async () => undefined
   })
   sock.ev.on('creds.update', () => { saveCreds(); scheduleAuthSave() })
+  sock.ev.on('contacts.upsert', (cs) => {
+    for (const c of cs || []) if (c?.id) contactMap[c.id] = { id: c.id, name: c.name || c.notify || c.verifiedName || '' }
+    log('CONTACTS_UPSERT', { n: (cs || []).length, total: Object.keys(contactMap).length })
+  })
+  sock.ev.on('contacts.update', (cs) => {
+    for (const c of cs || []) if (c?.id) contactMap[c.id] = { ...(contactMap[c.id] || {}), ...c }
+    log('CONTACTS_UPDATE', { n: (cs || []).length })
+  })
   sock.ev.on('connection.update', (u) => {
     const { connection, lastDisconnect, qr } = u
     if (qr) { st.qrSeen = true; st.connection = 'awaiting_auth'; log('QR_AVAILABLE'); notifyQr() }
@@ -183,6 +192,20 @@ const server = http.createServer(async (req, res) => {
     if (!ADMIN_TOKEN || auth !== ADMIN_TOKEN) return json(401, { error: 'unauthorized' })
     if (url.pathname === '/status') return json(200, st)
     if (url.pathname === '/pair' && req.method === 'POST') return json(200, await requestCode())
+    if (url.pathname === '/contacts') {
+      return json(200, { count: Object.keys(contactMap).length, contacts: Object.values(contactMap).slice(0, 300) })
+    }
+    if (url.pathname === '/send' && req.method === 'POST') {
+      const to = (url.searchParams.get('to') || '').trim()
+      const text = url.searchParams.get('text') || ''
+      if (!to || !text) return json(400, { error: 'to and text required' })
+      const jid = to.includes('@') ? to : to.replace(/\D/g, '') + '@s.whatsapp.net'
+      if (!sock || st.connection !== 'open') return json(409, { error: 'not connected', state: st.connection })
+      const sent = await sock.sendMessage(jid, { text })
+      if (sent?.key?.id) sentIds.add(sent.key.id)
+      log('MANUAL_SEND', { jid, id: sent?.key?.id, status: sent?.status })
+      return json(200, { sent: true, to: jid, id: sent?.key?.id })
+    }
     if (url.pathname === '/number' && req.method === 'POST') {
       const q = (url.searchParams.get('phone') || '').replace(/\D/g, '')
       if (q.length < 10) return json(400, { error: 'bad phone' })
