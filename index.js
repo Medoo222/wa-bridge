@@ -23,7 +23,8 @@ const histories = new Map()
 
 const logger = pino({ level: 'silent' })
 const sentIds = new Set()
-const replyJids = new Set((process.env.REPLY_JIDS || '').split(',').map(x => x.trim()).filter(Boolean))
+const OWNER_PHONE = (process.env.OWNER_PHONE || '201002891152').replace(/\D/g, '')
+const replyJids = new Set([OWNER_PHONE, OWNER_PHONE + '@s.whatsapp.net', ...(process.env.REPLY_JIDS || '').split(',').map(x => x.trim()).filter(Boolean)])
 const contactMap = {}
 const st = {
   connection: 'starting', qrSeen: false, registered: false, user: null,
