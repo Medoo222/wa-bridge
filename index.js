@@ -172,9 +172,13 @@ async function startSocket() {
         const isSelfChat = !!selfJid && jidNormalizedUser(jid) === selfJid
         const msg = m.message || {}
         const text = msg.conversation || msg.extendedTextMessage?.text || ''
-        st.lastMsg = { at: new Date().toISOString(), type: ev.type, fromMe: !!m.key?.fromMe, jid, selfChat: isSelfChat, len: text.length, replied: false }
+        let pnJid = null
+        try {
+          if (jid.endsWith('@lid') && sock.signalRepository?.lidMapping) pnJid = await sock.signalRepository.lidMapping.getPNForLID(jid)
+        } catch (e) { log('LID_RESOLVE_FAILED', e.message) }
+        st.lastMsg = { at: new Date().toISOString(), type: ev.type, fromMe: !!m.key?.fromMe, jid, pnJid, selfChat: isSelfChat, len: text.length, keys: Object.keys(msg), replied: false }
         log('MSG', { type: ev.type, fromMe: !!m.key?.fromMe, selfChat: isSelfChat, len: text.length })
-        const isAllowed = isSelfChat || replyJids.has(jidNormalizedUser(jid)) || replyJids.has((jid || '').split('@')[0])
+        const isAllowed = isSelfChat || replyJids.has(jidNormalizedUser(jid)) || replyJids.has((jid || '').split('@')[0]) || (pnJid && (replyJids.has(jidNormalizedUser(pnJid)) || replyJids.has(pnJid.split('@')[0])))
         if (!SELF_CHAT_REPLY || !isAllowed) continue
         if (sentIds.has(m.key?.id) || text === REPLY_TEXT || !text) continue
         const sent = await sock.sendMessage(jid, { text: REPLY_TEXT })
