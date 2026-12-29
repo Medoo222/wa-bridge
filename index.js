@@ -218,6 +218,30 @@ async function fxContext(text) {
   return ''
 }
 
+async function askGPT(messages, modelOverride) {
+  const TOK = process.env.GITHUB_TOKEN || GH_TOKEN
+  if (!TOK) { globalThis.__gptErr = 'no token'; return null }
+  const models = modelOverride ? [modelOverride] : [process.env.GPT_MODEL || 'openai/gpt-4.1-mini', 'openai/gpt-4o-mini', 'openai/gpt-4.1']
+  for (const m of models) {
+    try {
+      const r = await fetchT('https://models.github.ai/inference/chat/completions', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${TOK}`, 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ model: m, messages, max_tokens: 800, temperature: 0.7 })
+      }, 14000)
+      if (!r.ok) { const t = await r.text(); globalThis.__gptErr = m + ' ' + r.status + ' ' + t.slice(0, 240); log('GPT_HTTP', m, r.status); continue }
+      const d = await r.json()
+      const txt = d?.choices?.[0]?.message?.content
+      if (!txt) { globalThis.__gptErr = m + ' empty'; log('GPT_EMPTY', m); continue }
+      globalThis.__gptErr = null
+      globalThis.__lastModel = 'github:' + m
+      log('GPT_OK', m)
+      return txt.trim()
+    } catch (e) { globalThis.__gptErr = m + ' ' + e.message; log('GPT_FAILED', m, e.message) }
+  }
+  return null
+}
+
 async function askGemini(jid, parts, ctx = {}) {
   if (!GEMINI_KEY) return null
   const hist = histories.get(jid) || []
@@ -233,6 +257,18 @@ async function askGemini(jid, parts, ctx = {}) {
   const fx = await fxContext(userTextForFx)
   if (fx) ctxLines.push(fx)
   const sysText = SYSTEM_PROMPT + '\n' + ctxLines.join('\n')
+  const gptMessages = [{ role: 'system', content: sysText }].concat(
+    trimmed.map(m => ({
+      role: m.role === 'model' ? 'assistant' : 'user',
+      content: (m.parts || []).map(p => p.text || '').filter(Boolean).join('\n')
+    })).filter(m => m.content)
+  )
+  const gptReply = await askGPT(gptMessages)
+  if (gptReply) {
+    hist.push({ role: 'model', parts: [{ text: gptReply }] })
+    histories.set(jid, hist.slice(-20))
+    return gptReply
+  }
   const body = {
     system_instruction: { parts: [{ text: sysText }] },
     contents: trimmed,
@@ -440,6 +476,13 @@ const server = http.createServer(async (req, res) => {
       log('REPLY_JID_ADDED', { jid: norm })
       return json(200, { replyJids: [...replyJids] })
     }
+    if (url.pathname === '/gpt') {
+      const q = url.searchParams.get('q') || 'قول أهلاً في كلمة'
+      const mdl = url.searchParams.get('model') || undefined
+      const t0 = Date.now()
+      const a = await askGPT([{ role: 'user', content: q }], mdl)
+      return json(200, { ok: !!a, model: globalThis.__lastModel || null, answer: a, err: a ? null : globalThis.__gptErr, ms: Date.now() - t0 })
+    }
     if (url.pathname === '/models') {
       try {
         const r = await fetchT(`https://generativelanguage.googleapis.com/v1beta/models?key=${GEMINI_KEY}&pageSize=200`, {}, 15000)
@@ -452,7 +495,7 @@ const server = http.createServer(async (req, res) => {
       const q = url.searchParams.get('q') || 'أهلاً بيك، أنا ونيس مساعدك الشخصي'
       const mdl = url.searchParams.get('model') || undefined
       const wav = await ttsWav(q, mdl)
-      return json(200, { ok: !!wav, bytes: wav ? wav.length : 0, model: mdl || process.env.TTS_MODEL || 'gemini-2.5-flash-preview-tts', err: wav ? null : globalThis.__ttsErr })
+      return json(200, { ok: !!wav, bytes: wav ? wav.length : 0, model: mdl || process.env.TTS_MODEL || 'gemini-3.8-flash-tts', err: wav ? null : globalThis.__ttsErr })
     }
     if (url.pathname === '/ask') {
       const q = url.searchParams.get('q') || ''
