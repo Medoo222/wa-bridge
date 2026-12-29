@@ -175,7 +175,7 @@ function pcmToWav(pcm, sampleRate = 24000, channels = 1, bits = 16) {
 }
 
 async function ttsWav(text, model) {
-  const M = model || process.env.TTS_MODEL || 'gemini-2.5-flash-preview-tts'
+  const M = model || process.env.TTS_MODEL || 'gemini-3.8-flash-tts'
   if (!GEMINI_KEY || !text) return null
   try {
     const r = await fetchT(`https://generativelanguage.googleapis.com/v1beta/models/${M}:generateContent?key=${GEMINI_KEY}`, {
@@ -470,6 +470,17 @@ const server = http.createServer(async (req, res) => {
       if (!to || !text) return json(400, { error: 'to and text required' })
       const jid = to.includes('@') ? to : to.replace(/\D/g, '') + '@s.whatsapp.net'
       if (!sock || st.connection !== 'open') return json(409, { error: 'not connected', state: st.connection })
+      const voice = url.searchParams.get('voice') === '1'
+      const ownerJid = (st.user || '').replace(/:\d+@/, '@')
+      if (voice && jid !== ownerJid && jid !== PHONE + '@s.whatsapp.net') return json(403, { error: 'voice probe only allowed to owner chat' })
+      if (voice) {
+        const wav = await ttsWav(text)
+        if (!wav) return json(200, { sent: false, voice: false, err: globalThis.__ttsErr })
+        const vsent = await sock.sendMessage(jid, { audio: wav, mimetype: 'audio/wav', ptt: false })
+        if (vsent?.key?.id) sentIds.add(vsent.key.id)
+        log('MANUAL_SEND_VOICE', { jid, id: vsent?.key?.id, bytes: wav.length })
+        return json(200, { sent: true, voice: true, bytes: wav.length, to: jid, id: vsent?.key?.id })
+      }
       const sent = await sock.sendMessage(jid, { text })
       if (sent?.key?.id) sentIds.add(sent.key.id)
       log('MANUAL_SEND', { jid, id: sent?.key?.id, status: sent?.status })
