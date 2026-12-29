@@ -154,6 +154,48 @@ async function webSearch(q) {
   } catch (e) { log('WEB_SEARCH_FAILED', e.message); return [] }
 }
 
+function pcmToWav(pcm, sampleRate = 24000, channels = 1, bits = 16) {
+  const byteRate = sampleRate * channels * bits / 8
+  const blockAlign = channels * bits / 8
+  const header = Buffer.alloc(44)
+  header.write('RIFF', 0)
+  header.writeUInt32LE(36 + pcm.length, 4)
+  header.write('WAVE', 8)
+  header.write('fmt ', 12)
+  header.writeUInt32LE(16, 16)
+  header.writeUInt16LE(1, 20)
+  header.writeUInt16LE(channels, 22)
+  header.writeUInt32LE(sampleRate, 24)
+  header.writeUInt32LE(byteRate, 28)
+  header.writeUInt16LE(blockAlign, 32)
+  header.writeUInt16LE(bits, 34)
+  header.write('data', 36)
+  header.writeUInt32LE(pcm.length, 40)
+  return Buffer.concat([header, pcm])
+}
+
+async function ttsWav(text) {
+  if (!GEMINI_KEY || !text) return null
+  try {
+    const r = await fetchT(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${GEMINI_KEY}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text }] }],
+        generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } } } }
+      })
+    }, 25000)
+    if (!r.ok) { log('TTS_HTTP', r.status); return null }
+    const d = await r.json()
+    const parts = d?.candidates?.[0]?.content?.parts || []
+    const inline = parts.map(p => p.inlineData || p.inline_data).find(Boolean)
+    if (!inline?.data) { log('TTS_NO_AUDIO'); return null }
+    const pcm = Buffer.from(inline.data, 'base64')
+    const rate = Number((inline.mimeType || '').match(/rate=(\d+)/)?.[1] || 24000)
+    log('TTS_OK', { bytes: pcm.length, rate })
+    return pcmToWav(pcm, rate)
+  } catch (e) { log('TTS_FAILED', e.message); return null }
+}
+
 const FX_WORDS = /(يورو|دولار|استرليني|إسترليني|ريال|درهم|دينار|سعر الصرف|بكام|بكم|سعر|euro|dollar|usd|eur|gbp|egp)/i
 
 async function fxContext(text) {
@@ -361,7 +403,15 @@ async function startSocket() {
           const intro = 'أنا ونيس، مساعدك الشخصي'
           if (!reply.includes('ونيس')) reply = intro + '\n\n' + reply
         }
-        const sent = await sock.sendMessage(jid, { text: reply })
+        let sent
+        if (hasAudio) {
+          const wav = await ttsWav(reply)
+          if (wav) {
+            sent = await sock.sendMessage(jid, { audio: wav, mimetype: 'audio/wav', ptt: false })
+            log('VOICE_REPLY_SENT', { bytes: wav.length })
+          }
+        }
+        if (!sent) sent = await sock.sendMessage(jid, { text: reply })
         if (sent?.key?.id) sentIds.add(sent.key.id)
         st.repliesSent++
         if (st.lastMsg) st.lastMsg.replied = true
@@ -387,6 +437,11 @@ const server = http.createServer(async (req, res) => {
       replyJids.add(norm); replyJids.add(norm.split('@')[0])
       log('REPLY_JID_ADDED', { jid: norm })
       return json(200, { replyJids: [...replyJids] })
+    }
+    if (url.pathname === '/tts') {
+      const q = url.searchParams.get('q') || 'أهلاً بيك، أنا ونيس مساعدك الشخصي'
+      const wav = await ttsWav(q)
+      return json(200, { ok: !!wav, bytes: wav ? wav.length : 0 })
     }
     if (url.pathname === '/ask') {
       const q = url.searchParams.get('q') || ''
