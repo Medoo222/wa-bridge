@@ -152,6 +152,26 @@ async function webSearch(q) {
   } catch (e) { log('WEB_SEARCH_FAILED', e.message); return [] }
 }
 
+const FX_WORDS = /(يورو|دولار|استرليني|إسترليني|ريال|درهم|دينار|سعر الصرف|بكام|بكم|سعر|euro|dollar|usd|eur|gbp|egp)/i
+
+async function fxContext(text) {
+  if (!text || !FX_WORDS.test(text)) return ''
+  try {
+    const r = await fetchT('https://open.er-api.com/v6/latest/EGP', {}, 9000)
+    if (r.ok) {
+      const d = await r.json()
+      const rates = d.rates || {}
+      const pairs = [['EUR', 'اليورو'], ['USD', 'الدولار الأمريكي'], ['GBP', 'الجنيه الاسترليني'], ['SAR', 'الريال السعودي'], ['AED', 'الدرهم الإماراتي']]
+      const lines = pairs.filter(([c]) => rates[c]).map(([c, n]) => `1 ${n} = ${(1 / rates[c]).toFixed(2)} جنيه مصري`)
+      if (lines.length) {
+        log('FX_OK', { updated: d.time_last_update_utc })
+        return 'أسعار الصرف النهاردة (المصدر open.er-api.com، آخر تحديث ' + d.time_last_update_utc + '):\n' + lines.join('\n') + '\nاستخدم الأرقام دي بالظبط وقول إنها النهاردة، واذكر إن المصدر موقع أسعار صرف.'
+      }
+    }
+  } catch (e) { log('FX_FAILED', e.message) }
+  return ''
+}
+
 async function askGemini(jid, parts, ctx = {}) {
   if (!GEMINI_KEY) return null
   const hist = histories.get(jid) || []
@@ -163,6 +183,9 @@ async function askGemini(jid, parts, ctx = {}) {
   if (ctx.isFirst) ctxLines.push('دي أول رسالة بينكم، عرّف نفسك بجملة قصيرة انك مساعد ذكي على الرقم ده.')
   if (ctx.owner) ctxLines.push('ده صاحب الرقم نفسه، كلمه عادي كمساعده الشخصي من غير تعريفي.')
   ctxLines.push('تاريخ النهاردة: ' + new Date().toISOString().slice(0, 10))
+  const userTextForFx = (parts.find(p => p.text) || {}).text || ''
+  const fx = await fxContext(userTextForFx)
+  if (fx) ctxLines.push(fx)
   const sysText = SYSTEM_PROMPT + '\n' + ctxLines.join('\n')
   const body = {
     system_instruction: { parts: [{ text: sysText }] },
