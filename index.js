@@ -306,12 +306,10 @@ async function askGemini(jid, parts, ctx = {}) {
       content: (m.parts || []).map(p => p.text || '').filter(Boolean).join('\n')
     })).filter(m => m.content)
   )
-  let gptReply = await askPollinations(gptMessages)
-  if (!gptReply) gptReply = await askGPT(gptMessages)
-  if (gptReply) {
-    hist.push({ role: 'model', parts: [{ text: gptReply }] })
+  const finishReply = (r) => {
+    hist.push({ role: 'model', parts: [{ text: r }] })
     histories.set(jid, hist.slice(-20))
-    return gptReply
+    return r
   }
   const body = {
     system_instruction: { parts: [{ text: sysText }] },
@@ -369,12 +367,15 @@ async function askGemini(jid, parts, ctx = {}) {
       }
     } catch (e) { log('GEMINI_PLAIN_FAILED', e.message) }
   }
-  if (!d) return null
+  if (!d) {
+    let alt = await askPollinations(gptMessages)
+    if (!alt) alt = await askGPT(gptMessages)
+    if (alt) return finishReply(alt)
+    return null
+  }
   const text = d?.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('').trim()
   if (!text) { log('GEMINI_EMPTY', JSON.stringify(d).slice(0, 200)); return null }
-  hist.push({ role: 'model', parts: [{ text }] })
-  histories.set(jid, hist.slice(-20))
-  return text
+  return finishReply(text)
 }
 
 let sock = null
