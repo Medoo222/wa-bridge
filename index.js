@@ -218,6 +218,49 @@ async function fxContext(text) {
   return ''
 }
 
+async function askPollinations(messages, modelOverride) {
+  const models = modelOverride ? [modelOverride] : [process.env.PLL_MODEL || 'openai', 'openai-fast']
+  for (const m of models) {
+    try {
+      const r = await fetchT('https://text.pollinations.ai/openai', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: m, messages, max_tokens: 800, temperature: 0.7 })
+      }, 14000)
+      if (!r.ok) { globalThis.__pllErr = m + ' ' + r.status; log('PLL_HTTP', m, r.status); continue }
+      const d = await r.json()
+      const txt = d?.choices?.[0]?.message?.content
+      if (!txt) { globalThis.__pllErr = m + ' empty'; continue }
+      globalThis.__pllErr = null
+      globalThis.__lastModel = 'pollinations:' + m
+      log('PLL_OK', m)
+      return txt.trim()
+    } catch (e) { globalThis.__pllErr = m + ' ' + e.message; log('PLL_FAILED', m, e.message) }
+  }
+  return null
+}
+
+async function imagePrompt(arabic) {
+  const sys = 'حوّل طلب المستخدم لوصف صورة إنجليزي قصير ومحدد (أقل من 40 كلمة) مناسب لمولد صور. اكتب الوصف الإنجليزي فقط بدون أي شرح.'
+  const t = await askPollinations([{ role: 'system', content: sys }, { role: 'user', content: arabic }])
+  const clean = (t || '').replace(/^["'`]+|["'`]+$/g, '').split('\n')[0].trim()
+  return clean && clean.length > 3 ? clean : arabic
+}
+
+async function genImage(prompt) {
+  try {
+    const u = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=768&height=768&nologo=true&seed=${Math.floor(Math.random() * 1e6)}`
+    const r = await fetchT(u, {}, 60000)
+    if (!r.ok) { globalThis.__imgErr = 'http ' + r.status; log('IMG_HTTP', r.status); return null }
+    const buf = Buffer.from(await r.arrayBuffer())
+    if (buf.length < 2000) { globalThis.__imgErr = 'too small ' + buf.length; log('IMG_SMALL', buf.length); return null }
+    globalThis.__imgErr = null
+    log('IMG_OK', { bytes: buf.length })
+    return buf
+  } catch (e) { globalThis.__imgErr = e.message; log('IMG_FAILED', e.message); return null }
+}
+
+const IMG_REQ = /(ارسم|ارسمل|ارسملّي|ارسملي|صمملي|صمّم|صمم|صورلي|صوّرلي|اعمل\s*(لي\s*)?(صورة|صوره|رسمة|رسمه)|عايز\s*(صورة|صوره|رسمة)|draw|generate\s+an?\s+image|make\s+an?\s+image)/i
+
 async function askGPT(messages, modelOverride) {
   const TOK = process.env.GITHUB_TOKEN || GH_TOKEN
   if (!TOK) { globalThis.__gptErr = 'no token'; return null }
@@ -263,7 +306,8 @@ async function askGemini(jid, parts, ctx = {}) {
       content: (m.parts || []).map(p => p.text || '').filter(Boolean).join('\n')
     })).filter(m => m.content)
   )
-  const gptReply = await askGPT(gptMessages)
+  let gptReply = await askPollinations(gptMessages)
+  if (!gptReply) gptReply = await askGPT(gptMessages)
   if (gptReply) {
     hist.push({ role: 'model', parts: [{ text: gptReply }] })
     histories.set(jid, hist.slice(-20))
@@ -442,7 +486,19 @@ async function startSocket() {
           if (!reply.includes('ونيس')) reply = intro + '\n\n' + reply
         }
         let sent
-        if (hasAudio) {
+        if (text && IMG_REQ.test(text)) {
+          const ip = await imagePrompt(text)
+          const img = await genImage(ip)
+          if (img) {
+            try {
+              sent = await sock.sendMessage(jid, { image: img, mimetype: 'image/jpeg', caption: reply })
+              log('IMAGE_SENT', { bytes: img.length, prompt: ip.slice(0, 120) })
+            } catch (e) { log('IMAGE_SEND_FAILED', e.message) }
+          } else {
+            log('IMAGE_GEN_FAILED', globalThis.__imgErr || 'unknown')
+          }
+        }
+        if (!sent && hasAudio) {
           const wav = await ttsWav(reply)
           if (wav) {
             sent = await sock.sendMessage(jid, { audio: wav, mimetype: 'audio/wav', ptt: false })
@@ -476,12 +532,31 @@ const server = http.createServer(async (req, res) => {
       log('REPLY_JID_ADDED', { jid: norm })
       return json(200, { replyJids: [...replyJids] })
     }
+    if (url.pathname === '/img') {
+      const q = url.searchParams.get('q') || ''
+      const to = (url.searchParams.get('to') || '').trim()
+      if (!q) return json(400, { error: 'q required' })
+      const ip = await imagePrompt(q)
+      const img = await genImage(ip)
+      if (!img) return json(200, { ok: false, prompt: ip, err: globalThis.__imgErr || 'unknown' })
+      if (to) {
+        const jid = to.includes('@') ? to : to.replace(/\D/g, '') + '@s.whatsapp.net'
+        const ownerJid = (st.user || '').replace(/:\d+@/, '@')
+        if (jid !== ownerJid && jid !== PHONE + '@s.whatsapp.net') return json(403, { ok: false, error: 'image probe only to owner chat', bytes: img.length })
+        if (!sock || st.connection !== 'open') return json(409, { ok: false, error: 'not connected', bytes: img.length })
+        const sent = await sock.sendMessage(jid, { image: img, mimetype: 'image/jpeg', caption: url.searchParams.get('caption') || '' })
+        if (sent?.key?.id) sentIds.add(sent.key.id)
+        return json(200, { ok: true, sent: true, bytes: img.length, prompt: ip, id: sent?.key?.id })
+      }
+      return json(200, { ok: true, bytes: img.length, prompt: ip })
+    }
     if (url.pathname === '/gpt') {
       const q = url.searchParams.get('q') || 'قول أهلاً في كلمة'
       const mdl = url.searchParams.get('model') || undefined
       const t0 = Date.now()
-      const a = await askGPT([{ role: 'user', content: q }], mdl)
-      return json(200, { ok: !!a, model: globalThis.__lastModel || null, answer: a, err: a ? null : globalThis.__gptErr, ms: Date.now() - t0 })
+      let a = await askPollinations([{ role: 'user', content: q }], mdl)
+      if (!a) a = await askGPT([{ role: 'user', content: q }], mdl)
+      return json(200, { ok: !!a, model: globalThis.__lastModel || null, answer: a, err: a ? null : (globalThis.__pllErr || globalThis.__gptErr), ms: Date.now() - t0 })
     }
     if (url.pathname === '/models') {
       try {
