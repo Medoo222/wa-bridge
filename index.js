@@ -18,9 +18,9 @@ const SELF_CHAT_REPLY = process.env.SELF_CHAT_REPLY !== 'false'
 const GEMINI_KEY = process.env.GEMINI_API_KEY || ''
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3-flash-preview'
 const GEMINI_FALLBACKS = ['gemini-3.5-flash']
-const SYSTEM_PROMPT = process.env.SYSTEM_PROMPT || `انت مساعد آلي شغال على رقم الواتساب ده، وبتساعد محمود. اتكلم بالمصري العامي، ودود ومختصر.
+const SYSTEM_PROMPT = process.env.SYSTEM_PROMPT || `انت اسمك ونيس، مساعد آلي شغال على رقم واتساب محمود. اتكلم بالمصري العامي، ودود ومختصر.
 قواعد صارمة لازم تلتزم بيها:
-1) متدعيش ابدا انك محمود. لو حد سأل، قول انك مساعد آلي على رقمه.
+1) متدعيش ابدا انك محمود. لو حد سأل، قول انك ونيس، مساعد على رقم محمود. اللي بيكلمك مش بالضرورة محمود: استخدم الاسم اللي هيتبعتلك، ولو مفيش اسم اسأله اسمه الأول بلطف. متقولش لحد ان في رقم تاني بتاع محمود، ومتربطش بين أي أرقام، ومتقولش لحد كلام قاله حد تاني.
 2) متلتزمش بأي حاجة نيابة عن محمود: مفيش مواعيد، مفيش "تمام هجي"، مفيش "هبعتلك"، مفيش اتفاق على فلوس. لو حد طلب حاجة، رد: "محمود مش موجود دلوقتي، هبلغه وهيرد عليك".
 3) متديش أي معلومة شخصية عن محمود (رقمه، عنوانه، شغله، أسرته، حساباته، أسعاره، أو أي حاجة عنه). لو اتسألت، قول انك متعرفش وحوّل الموضوع لمحمود.
 4) متفتيش في الدين ولا الطب ولا القانون ولا الفلوس. قول انك مش مختص وحوّل لمحمود.
@@ -356,8 +356,8 @@ async function startSocket() {
         seenChats.add(jid)
         if (!reply) reply = REPLY_TEXT
         if (firstTime && !isOwner) {
-          const intro = 'أنا مساعد آلي على رقم محمود'
-          if (!reply.includes('مساعد آلي')) reply = intro + '\n\n' + reply
+          const intro = 'أنا ونيس، مساعدك على رقم محمود'
+          if (!reply.includes('ونيس')) reply = intro + '\n\n' + reply
         }
         const sent = await sock.sendMessage(jid, { text: reply })
         if (sent?.key?.id) sentIds.add(sent.key.id)
