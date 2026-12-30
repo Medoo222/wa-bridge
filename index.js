@@ -40,6 +40,7 @@ const sentIds = new Set()
 const OWNER_PHONE = (process.env.OWNER_PHONE || '201002891152').replace(/\D/g, '')
 const replyJids = new Set([OWNER_PHONE, OWNER_PHONE + '@s.whatsapp.net', ...(process.env.REPLY_JIDS || '').split(',').map(x => x.trim()).filter(Boolean)])
 const contactMap = {}
+const inboundLog = []
 const st = {
   connection: 'starting', qrSeen: false, registered: false, user: null,
   lastCode: null, codeAt: null, pairRequests: 0, lastError: null, phone: PHONE,
@@ -461,6 +462,10 @@ async function startSocket() {
         } catch (e) { log('LID_RESOLVE_FAILED', e.message) }
         st.lastMsg = { at: new Date().toISOString(), type: ev.type, fromMe: !!m.key?.fromMe, jid, pnJid, selfChat: isSelfChat, len: text.length, keys: Object.keys(msg), replied: false }
         log('MSG', { type: ev.type, fromMe: !!m.key?.fromMe, selfChat: isSelfChat, len: text.length })
+        if (!m.key?.fromMe && !isSelfChat) {
+          inboundLog.push({ at: new Date().toISOString(), jid, pnJid, len: text.length, text: text.slice(0, 160), keys: Object.keys(msg), replied: false })
+          if (inboundLog.length > 100) inboundLog.shift()
+        }
         const isGroup = /@g\.us$/.test(jid) || /@broadcast$/.test(jid) || /@newsletter$/.test(jid) || jid === 'status@broadcast'
         const isOwner = isSelfChat || replyJids.has(jidNormalizedUser(jid)) || replyJids.has((jid || '').split('@')[0]) || (pnJid && (replyJids.has(jidNormalizedUser(pnJid)) || replyJids.has(pnJid.split('@')[0])))
         const isAllowed = !isGroup && jid
@@ -512,6 +517,7 @@ async function startSocket() {
         if (sent?.key?.id) sentIds.add(sent.key.id)
         st.repliesSent++
         if (st.lastMsg) st.lastMsg.replied = true
+        if (inboundLog.length && inboundLog[inboundLog.length - 1].replied === false && inboundLog[inboundLog.length - 1].jid === jid) inboundLog[inboundLog.length - 1].replied = true
         log('REPLY_SENT_SELF_CHAT')
       } catch (e) { log('MSG_HANDLER_ERROR', e.message) }
     }
@@ -526,6 +532,7 @@ const server = http.createServer(async (req, res) => {
     const auth = (req.headers['authorization'] || '').replace('Bearer ', '')
     if (!ADMIN_TOKEN || auth !== ADMIN_TOKEN) return json(401, { error: 'unauthorized' })
     if (url.pathname === '/status') return json(200, st)
+    if (url.pathname === '/inbound') return json(200, { count: inboundLog.length, inbound: inboundLog })
     if (url.pathname === '/pair' && req.method === 'POST') return json(200, await requestCode())
     if (url.pathname === '/replyto' && req.method === 'POST') {
       const j = (url.searchParams.get('jid') || '').trim()
