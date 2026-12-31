@@ -29,6 +29,7 @@ const SYSTEM_PROMPT = process.env.SYSTEM_PROMPT || `انت اسمك ونيس، �
 7) أي معلومة متغيرة (سعر، خبر، موعد، نتيجة) لازم تكون من بحث حديث وقول "النهاردة". متجيبش رقم من ذاكرتك.
 8) لو مش متأكد قول مش متأكد. ممنوع تخترع.
 9) ممنوع إيموجي خالص: لا وجوه ولا ميداليات ولا رموز ولا أي إيموجي، في أي رد. نص عادي بس. لو حد باعتلك إيموجي، رد عليك بكلام عادي من غير إيموجي.
+11) لو وصلتك رسالة صوتية (ريكورد)، اعتبرها كلام اللي بيكلمك بالظبط ورد على مضمونها. لو الصوت مش واضح أو مش مسموع، قول إنك مش سمعت الرسالة كويس واطلب منه يبعتها تاني، ومتقولش أبدا إنك فهمت حاجة مش مسموعة.
 10) الأسماء الإنجليزية تتكتب بالعربي: لو اسم اللي بيكلمك أو أي اسم حد إنجليزي (Ahmed، Ibrahim، Mohamed...) اكتبه بالحروف العربي (أحمد، إبراهيم، محمد) ومتكتبهوش بالحروف اللاتينية. ولو الاسم أعجمي مالوش مقابل عربي، اكتبه بالحروف العربي زي ما بيتنطق.
 متتكلمش عن نفسك كتقنية.`
 const REPLY_TEXT = process.env.REPLY_TEXT || 'المساعد متصل، وصلت رسالتك.'
@@ -491,10 +492,11 @@ async function startSocket() {
         if (sentIds.has(m.key?.id) || text === REPLY_TEXT || (!text && !hasAudio && !hasOther)) continue
         const parts = []
         if (text) parts.push({ text })
+        let audioFailed = false
         if (msg.audioMessage) {
           const a = await downloadAudio(msg)
           if (a) parts.push({ inline_data: { mime_type: a.mimeType, data: a.base64 } })
-          else parts.push({ text: '(رسالة صوتية مش قادر أسمعها)' })
+          else { audioFailed = true; parts.push({ text: '(رسالة صوتية مش قادر أسمعها)' }) }
         }
         if (msg.imageMessage) parts.push({ text: '(بعتنى صورة)' })
         if (msg.stickerMessage) parts.push({ text: '(بعتنى استيكر)' })
@@ -502,8 +504,14 @@ async function startSocket() {
         const senderName = (m.pushName || contactMap[jid]?.name || '').trim()
         const firstTime = !seenChats.has(jid)
         let reply = null
-        try { reply = await askGemini(jid, parts, { name: senderName, isFirst: firstTime, owner: isOwner }) } catch (e) { log('GEMINI_CALL_FAILED', e.message) }
+        if (!audioFailed) {
+          try { reply = await askGemini(jid, parts, { name: senderName, isFirst: firstTime, owner: isOwner }) } catch (e) { log('GEMINI_CALL_FAILED', e.message) }
+        }
         seenChats.add(jid)
+        if (!reply && (audioFailed || msg.audioMessage)) {
+          reply = 'مقدرتش أسمع الرسالة الصوتية دي كويس. ممكن تبعتها تاني أو تكتبها؟'
+          log('AUDIO_NOT_UNDERSTOOD', { jid, audioFailed })
+        }
         if (!reply) reply = REPLY_TEXT
         if (firstTime && !isOwner) {
           const intro = 'أنا ونيس، مساعدك الشخصي'
@@ -525,9 +533,11 @@ async function startSocket() {
         if (!sent && hasAudio) {
           const wav = await ttsWav(reply)
           if (wav) {
-            sent = await sock.sendMessage(jid, { audio: wav, mimetype: 'audio/wav', ptt: false })
-            log('VOICE_REPLY_SENT', { bytes: wav.length })
-          }
+            try {
+              sent = await sock.sendMessage(jid, { audio: wav, mimetype: 'audio/wav', ptt: false })
+              log('VOICE_REPLY_SENT', { bytes: wav.length })
+            } catch (e) { log('VOICE_REPLY_FAILED', e.message) }
+          } else { log('VOICE_TTS_FAILED', globalThis.__ttsErr || 'unknown') }
         }
         if (!sent) sent = await sock.sendMessage(jid, { text: reply })
         if (sent?.key?.id) sentIds.add(sent.key.id)
@@ -549,6 +559,29 @@ const server = http.createServer(async (req, res) => {
     if (!ADMIN_TOKEN || auth !== ADMIN_TOKEN) return json(401, { error: 'unauthorized' })
     if (url.pathname === '/status') return json(200, st)
     if (url.pathname === '/inbound') return json(200, { count: inboundLog.length, inbound: inboundLog })
+    if (url.pathname === '/simulate-voice') {
+      const t0 = Date.now()
+      const src = url.searchParams.get('src') || 'tts'
+      let mime = 'audio/wav', b64 = null
+      if (src === 'tts') {
+        const spoken = url.searchParams.get('text') || 'عايز أعرف سعر اليورو النهاردة بكام'
+        const wav = await ttsWav(spoken)
+        if (!wav) return json(200, { ok: false, stage: 'tts_source', err: globalThis.__ttsErr || 'tts failed' })
+        b64 = wav.toString('base64')
+      } else {
+        const u = url.searchParams.get('url')
+        if (!u) return json(400, { error: 'url required' })
+        const r = await fetchT(u, {}, 20000)
+        if (!r.ok) return json(200, { ok: false, stage: 'fetch', err: 'http ' + r.status })
+        mime = r.headers.get('content-type') || 'audio/ogg'
+        b64 = Buffer.from(await r.arrayBuffer()).toString('base64')
+      }
+      const parts = [{ inline_data: { mime_type: mime, data: b64 } }]
+      const reply = await askGemini('sim-voice-' + Date.now(), parts, { name: '', isFirst: false, owner: true })
+      let voiceBytes = 0
+      if (reply) { const w2 = await ttsWav(reply); voiceBytes = w2 ? w2.length : 0 }
+      return json(200, { ok: !!reply, heardReply: reply, voiceBytes, bytesIn: b64.length, mime, ms: Date.now() - t0 })
+    }
     if (url.pathname === '/decide') {
       const q = url.searchParams
       const d = shouldReplyTo({ fromMe: q.get('fromMe') === '1', isGroup: q.get('group') === '1', jid: q.get('jid') || 'x@s.whatsapp.net' })
