@@ -141,6 +141,31 @@ async function downloadAudio(msg) {
   } catch (e) { log('AUDIO_DOWNLOAD_FAILED', e.message); return null }
 }
 
+async function transcribeAudio(b64, mime) {
+  if (!GEMINI_KEY || !b64) return null
+  const models = [GEMINI_MODEL, ...GEMINI_FALLBACKS].filter((m, i, a) => a.indexOf(m) === i)
+  const body = {
+    contents: [{ role: 'user', parts: [
+      { inline_data: { mime_type: mime || 'audio/ogg', data: b64 } },
+      { text: 'فرّغ الرسالة الصوتية دي لنص مكتوب بلغتها (عربي مصري غالباً). اكتب النص بس من غير أي تعليق. لو مفيش كلام مسموع اكتب: (مفيش صوت واضح)' }
+    ] }],
+    generationConfig: { temperature: 0, maxOutputTokens: 400 }
+  }
+  for (const model of models) {
+    try {
+      const r = await fetchT(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_KEY}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+      }, 20000)
+      if (!r.ok) { log('STT_HTTP', model, r.status); continue }
+      const d = await r.json()
+      const t = (d?.candidates?.[0]?.content?.parts || []).map(x => x.text || '').join('').trim()
+      if (t && !/مفيش صوت واضح/.test(t)) { log('STT_OK', { model, chars: t.length }); return t }
+      log('STT_EMPTY', model)
+    } catch (e) { log('STT_FAILED', model, e.message) }
+  }
+  return null
+}
+
 async function fetchT(url, opts = {}, ms = 12000) {
   const ctl = new AbortController()
   const t = setTimeout(() => ctl.abort(), ms)
@@ -313,6 +338,7 @@ async function askGemini(jid, parts, ctx = {}) {
   const userTextForFx = (parts.find(p => p.text) || {}).text || ''
   const fx = await fxContext(userTextForFx)
   if (fx) ctxLines.push(fx)
+  else ctxLines.push('لو السؤال عن سعر أو رقم متغير ومفيش عندك بيانات حديثة، قول إنك مش عندك الرقم النهاردة ومتخمنش رقم من دماغك.')
   const sysText = SYSTEM_PROMPT + '\n' + ctxLines.join('\n')
   const gptMessages = [{ role: 'system', content: sysText }].concat(
     trimmed.map(m => ({
@@ -474,7 +500,7 @@ async function startSocket() {
         st.lastMsg = { at: new Date().toISOString(), type: ev.type, fromMe: !!m.key?.fromMe, jid, pnJid, selfChat: isSelfChat, len: text.length, keys: Object.keys(msg), replied: false }
         log('MSG', { type: ev.type, fromMe: !!m.key?.fromMe, selfChat: isSelfChat, len: text.length })
         if (!m.key?.fromMe && !isSelfChat) {
-          inboundLog.push({ at: new Date().toISOString(), jid, pnJid, len: text.length, text: text.slice(0, 160), keys: Object.keys(msg), replied: false })
+          inboundLog.push({ at: new Date().toISOString(), jid, pnJid, len: text.length, text: text.slice(0, 160), keys: Object.keys(msg), audio: !!msg.audioMessage, transcript: null, replied: false })
           if (inboundLog.length > 100) inboundLog.shift()
         }
         const isGroup = /@g\.us$/.test(jid) || /@broadcast$/.test(jid) || /@newsletter$/.test(jid) || jid === 'status@broadcast'
@@ -493,10 +519,15 @@ async function startSocket() {
         const parts = []
         if (text) parts.push({ text })
         let audioFailed = false
+        let transcript = null
         if (msg.audioMessage) {
           const a = await downloadAudio(msg)
-          if (a) parts.push({ inline_data: { mime_type: a.mimeType, data: a.base64 } })
-          else { audioFailed = true; parts.push({ text: '(رسالة صوتية مش قادر أسمعها)' }) }
+          if (a) {
+            transcript = await transcribeAudio(a.base64, a.mimeType)
+            if (transcript) parts.push({ text: transcript })
+            else { audioFailed = true; parts.push({ text: '(رسالة صوتية مش قادر أسمعها)' }) }
+          } else { audioFailed = true; parts.push({ text: '(رسالة صوتية مش قادر أسمعها)' }) }
+          if (inboundLog.length) inboundLog[inboundLog.length - 1].transcript = transcript
         }
         if (msg.imageMessage) parts.push({ text: '(بعتنى صورة)' })
         if (msg.stickerMessage) parts.push({ text: '(بعتنى استيكر)' })
@@ -576,11 +607,12 @@ const server = http.createServer(async (req, res) => {
         mime = r.headers.get('content-type') || 'audio/ogg'
         b64 = Buffer.from(await r.arrayBuffer()).toString('base64')
       }
-      const parts = [{ inline_data: { mime_type: mime, data: b64 } }]
+      const tr = await transcribeAudio(b64, mime)
+      const parts = tr ? [{ text: tr }] : [{ text: '(مفيش صوت واضح)' }]
       const reply = await askGemini('sim-voice-' + Date.now(), parts, { name: '', isFirst: false, owner: true })
       let voiceBytes = 0
       if (reply) { const w2 = await ttsWav(reply); voiceBytes = w2 ? w2.length : 0 }
-      return json(200, { ok: !!reply, heardReply: reply, voiceBytes, bytesIn: b64.length, mime, ms: Date.now() - t0 })
+      return json(200, { ok: !!reply, transcript: tr, heardReply: reply, voiceBytes, bytesIn: b64.length, mime, ms: Date.now() - t0 })
     }
     if (url.pathname === '/decide') {
       const q = url.searchParams
