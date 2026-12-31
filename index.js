@@ -42,6 +42,7 @@ const OWNER_PHONE = (process.env.OWNER_PHONE || '201002891152').replace(/\D/g, '
 const replyJids = new Set([OWNER_PHONE, OWNER_PHONE + '@s.whatsapp.net', ...(process.env.REPLY_JIDS || '').split(',').map(x => x.trim()).filter(Boolean)])
 const contactMap = {}
 const inboundLog = []
+const mediaStore = new Map() // id -> {at, jid, mimetype, filename, buf}
 
 // Single source of truth for "should the bot answer this event?".
 // Anything sent from the linked account itself (any device, self-chat, other chat, group) is never answered.
@@ -164,6 +165,25 @@ async function transcribeAudio(b64, mime) {
     } catch (e) { log('STT_FAILED', model, e.message) }
   }
   return null
+}
+
+async function saveInboundMedia(msg, jid, kind) {
+  try {
+    const { downloadContentFromMessage } = await import('baileys')
+    const node = msg[kind]
+    if (!node) return null
+    const type = kind === 'imageMessage' ? 'image' : kind === 'videoMessage' ? 'video' : 'document'
+    const stream = await downloadContentFromMessage(node, type)
+    const chunks = []
+    for await (const c of stream) chunks.push(c)
+    const buf = Buffer.concat(chunks)
+    if (!buf.length) return null
+    const id = 'm' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+    mediaStore.set(id, { at: new Date().toISOString(), jid, mimetype: node.mimetype || 'application/octet-stream', filename: node.fileName || null, buf })
+    while (mediaStore.size > 30) mediaStore.delete(mediaStore.keys().next().value)
+    log('MEDIA_SAVED', { id, jid, kind, bytes: buf.length, mimetype: node.mimetype || null, filename: node.fileName || null })
+    return { id, bytes: buf.length, mimetype: node.mimetype || null, filename: node.fileName || null }
+  } catch (e) { log('MEDIA_SAVE_FAILED', kind, e.message); return null }
 }
 
 async function fetchT(url, opts = {}, ms = 12000) {
@@ -529,6 +549,11 @@ async function startSocket() {
           } else { audioFailed = true; parts.push({ text: '(رسالة صوتية مش قادر أسمعها)' }) }
           if (inboundLog.length) inboundLog[inboundLog.length - 1].transcript = transcript
         }
+        if (msg.imageMessage || msg.documentMessage || msg.videoMessage) {
+          const kind = msg.imageMessage ? 'imageMessage' : msg.documentMessage ? 'documentMessage' : 'videoMessage'
+          const saved = await saveInboundMedia(msg, jid, kind)
+          if (saved && inboundLog.length) inboundLog[inboundLog.length - 1].media = saved
+        }
         if (msg.imageMessage) parts.push({ text: '(بعتنى صورة)' })
         if (msg.stickerMessage) parts.push({ text: '(بعتنى استيكر)' })
         if (!parts.length) parts.push({ text: '(رسالة مش نصية)' })
@@ -590,6 +615,14 @@ const server = http.createServer(async (req, res) => {
     if (!ADMIN_TOKEN || auth !== ADMIN_TOKEN) return json(401, { error: 'unauthorized' })
     if (url.pathname === '/status') return json(200, st)
     if (url.pathname === '/inbound') return json(200, { count: inboundLog.length, inbound: inboundLog })
+    if (url.pathname === '/media') {
+      const id = url.searchParams.get('id')
+      if (!id) return json(200, { count: mediaStore.size, media: [...mediaStore.entries()].map(([k, v]) => ({ id: k, at: v.at, jid: v.jid, bytes: v.buf.length, mimetype: v.mimetype, filename: v.filename })) })
+      const item = mediaStore.get(id)
+      if (!item) return json(404, { error: 'not found' })
+      res.writeHead(200, { 'content-type': item.mimetype || 'application/octet-stream', 'content-length': item.buf.length, 'content-disposition': `attachment; filename="${item.filename || id + '.bin'}"` })
+      return res.end(item.buf)
+    }
     if (url.pathname === '/simulate-voice') {
       const t0 = Date.now()
       const src = url.searchParams.get('src') || 'tts'
