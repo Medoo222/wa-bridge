@@ -41,10 +41,20 @@ const OWNER_PHONE = (process.env.OWNER_PHONE || '201002891152').replace(/\D/g, '
 const replyJids = new Set([OWNER_PHONE, OWNER_PHONE + '@s.whatsapp.net', ...(process.env.REPLY_JIDS || '').split(',').map(x => x.trim()).filter(Boolean)])
 const contactMap = {}
 const inboundLog = []
+
+// Single source of truth for "should the bot answer this event?".
+// Anything sent from the linked account itself (any device, self-chat, other chat, group) is never answered.
+function shouldReplyTo({ fromMe, isGroup, jid }) {
+  if (fromMe) return { reply: false, reason: 'from_me' }
+  if (!jid) return { reply: false, reason: 'no_jid' }
+  if (isGroup) return { reply: false, reason: 'group_or_broadcast' }
+  if (!SELF_CHAT_REPLY) return { reply: false, reason: 'disabled' }
+  return { reply: true, reason: 'inbound_dm' }
+}
 const st = {
   connection: 'starting', qrSeen: false, registered: false, user: null,
   lastCode: null, codeAt: null, pairRequests: 0, lastError: null, phone: PHONE,
-  startedAt: new Date().toISOString(), msgsSeen: 0, repliesSent: 0,
+  startedAt: new Date().toISOString(), msgsSeen: 0, repliesSent: 0, skipped: 0, skippedFromMe: 0,
   storeReady: false, lastSave: null, lastSaveError: null, ai: !!GEMINI_KEY
 }
 
@@ -468,8 +478,14 @@ async function startSocket() {
         }
         const isGroup = /@g\.us$/.test(jid) || /@broadcast$/.test(jid) || /@newsletter$/.test(jid) || jid === 'status@broadcast'
         const isOwner = isSelfChat || replyJids.has(jidNormalizedUser(jid)) || replyJids.has((jid || '').split('@')[0]) || (pnJid && (replyJids.has(jidNormalizedUser(pnJid)) || replyJids.has(pnJid.split('@')[0])))
-        const isAllowed = !isGroup && jid
-        if (!SELF_CHAT_REPLY || !isAllowed) continue
+        const fromMe = !!m.key?.fromMe
+        const dec = shouldReplyTo({ fromMe, isGroup, jid })
+        if (!dec.reply) {
+          st.skipped = (st.skipped || 0) + 1
+          if (fromMe) { st.skippedFromMe = (st.skippedFromMe || 0) + 1; log('SKIP_FROM_ME', { jid, selfChat: isSelfChat, reason: dec.reason }) }
+          else log('SKIP_MSG', { jid, reason: dec.reason })
+          continue
+        }
         const hasAudio = !!msg.audioMessage
         const hasOther = !!(msg.imageMessage || msg.stickerMessage || msg.videoMessage)
         if (sentIds.has(m.key?.id) || text === REPLY_TEXT || (!text && !hasAudio && !hasOther)) continue
@@ -533,6 +549,11 @@ const server = http.createServer(async (req, res) => {
     if (!ADMIN_TOKEN || auth !== ADMIN_TOKEN) return json(401, { error: 'unauthorized' })
     if (url.pathname === '/status') return json(200, st)
     if (url.pathname === '/inbound') return json(200, { count: inboundLog.length, inbound: inboundLog })
+    if (url.pathname === '/decide') {
+      const q = url.searchParams
+      const d = shouldReplyTo({ fromMe: q.get('fromMe') === '1', isGroup: q.get('group') === '1', jid: q.get('jid') || 'x@s.whatsapp.net' })
+      return json(200, d)
+    }
     if (url.pathname === '/pair' && req.method === 'POST') return json(200, await requestCode())
     if (url.pathname === '/replyto' && req.method === 'POST') {
       const j = (url.searchParams.get('jid') || '').trim()
