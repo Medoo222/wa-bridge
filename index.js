@@ -762,6 +762,18 @@ const server = http.createServer(async (req, res) => {
         return json(200, { status: r.status, tts: names, total: (d.models || []).length, err: d.error ? d.error.message : null })
       } catch (e) { return json(200, { error: e.message }) }
     }
+    if (url.pathname === '/vision') {
+      const u = url.searchParams.get('url')
+      const q = url.searchParams.get('q') || 'حلل الصورة دي وقول فيها إيه'
+      if (!u) return json(400, { error: 'url required' })
+      const t0 = Date.now()
+      const r = await fetchT(u, {}, 20000)
+      if (!r.ok) return json(200, { ok: false, stage: 'fetch', err: 'http ' + r.status })
+      const mime = r.headers.get('content-type') || 'image/jpeg'
+      const b64 = Buffer.from(await r.arrayBuffer()).toString('base64')
+      const ans = await askGemini('vis-' + Date.now(), [{ inline_data: { mime_type: mime, data: b64 } }, { text: q }], { name: '', isFirst: false, owner: true })
+      return json(200, { ok: !!ans, answer: ans, bytesIn: b64.length, mime, ms: Date.now() - t0 })
+    }
     if (url.pathname === '/say') {
       const q = url.searchParams.get('q') || ''
       if (!q) return json(400, { error: 'q required' })
