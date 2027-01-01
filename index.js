@@ -167,7 +167,7 @@ async function transcribeAudio(b64, mime) {
   return null
 }
 
-async function saveInboundMedia(msg, jid, kind) {
+async function mediaToBase64(msg, kind) {
   try {
     const { downloadContentFromMessage } = await import('baileys')
     const node = msg[kind]
@@ -178,6 +178,16 @@ async function saveInboundMedia(msg, jid, kind) {
     for await (const c of stream) chunks.push(c)
     const buf = Buffer.concat(chunks)
     if (!buf.length) return null
+    return { b64: buf.toString('base64'), buf, mimetype: node.mimetype || (kind === 'imageMessage' ? 'image/jpeg' : 'application/octet-stream'), filename: node.fileName || null }
+  } catch (e) { log('MEDIA_READ_FAILED', kind, e.message); return null }
+}
+
+async function saveInboundMedia(msg, jid, kind) {
+  try {
+    const node = msg[kind]
+    const got = await mediaToBase64(msg, kind)
+    if (!got) return null
+    const buf = got.buf
     const id = 'm' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
     mediaStore.set(id, { at: new Date().toISOString(), jid, mimetype: node.mimetype || 'application/octet-stream', filename: node.fileName || null, buf })
     while (mediaStore.size > 30) mediaStore.delete(mediaStore.keys().next().value)
@@ -324,7 +334,7 @@ async function askPollinations(messages, modelOverride) {
     try {
       const r = await fetchT('https://text.pollinations.ai/openai', {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ model: m, messages, max_tokens: 800, temperature: 0.7 })
+        body: JSON.stringify({ model: m, messages, max_tokens: 1400, temperature: 0.7 })
       }, 14000)
       if (!r.ok) { globalThis.__pllErr = m + ' ' + r.status; log('PLL_HTTP', m, r.status); continue }
       const d = await r.json()
@@ -370,7 +380,7 @@ async function askGPT(messages, modelOverride) {
       const r = await fetchT('https://models.github.ai/inference/chat/completions', {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${TOK}`, 'Content-Type': 'application/json', 'Accept': 'application/json' },
-        body: JSON.stringify({ model: m, messages, max_tokens: 800, temperature: 0.7 })
+        body: JSON.stringify({ model: m, messages, max_tokens: 1400, temperature: 0.7 })
       }, 14000)
       if (!r.ok) { const t = await r.text(); globalThis.__gptErr = m + ' ' + r.status + ' ' + t.slice(0, 240); log('GPT_HTTP', m, r.status); continue }
       const d = await r.json()
@@ -415,7 +425,7 @@ async function askGemini(jid, parts, ctx = {}) {
   const body = {
     system_instruction: { parts: [{ text: sysText }] },
     contents: trimmed,
-    generationConfig: { temperature: 0.7, maxOutputTokens: 800 },
+    generationConfig: { temperature: 0.7, maxOutputTokens: 2048, thinkingConfig: { thinkingBudget: 0 } },
     tools: [{ google_search: {} }]
   }
   const models = [GEMINI_MODEL, ...GEMINI_FALLBACKS].filter((m, i, a) => a.indexOf(m) === i)
@@ -425,9 +435,19 @@ async function askGemini(jid, parts, ctx = {}) {
       const r = await fetchT(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_KEY}`, {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
       })
-      if (!r.ok) { log('GEMINI_HTTP_ERROR', { model, status: r.status, body: (await r.text()).slice(0, 160) }); continue }
+      if (!r.ok) {
+        const errBody = (await r.text()).slice(0, 200)
+        log('GEMINI_HTTP_ERROR', { model, status: r.status, body: errBody })
+        if (r.status === 400 && /thinking/i.test(errBody)) { delete body.generationConfig.thinkingConfig; log('GEMINI_RETRY_NO_THINKING', { model }) }
+        continue
+      }
       d = await r.json()
-      if (d?.candidates?.[0]?.content?.parts?.length) { log('GEMINI_OK', { model }); break }
+      const fr = d?.candidates?.[0]?.finishReason
+      if (fr) log('GEMINI_FINISH', { model, finishReason: fr })
+      if (d?.candidates?.[0]?.content?.parts?.length) {
+        if (fr === 'MAX_TOKENS') { log('GEMINI_TRUNCATED', { model }); body.generationConfig.maxOutputTokens = 4096; continue }
+        log('GEMINI_OK', { model }); break
+      }
     } catch (e) { log('GEMINI_FETCH_FAILED', { model, msg: e.message }) }
   }
   if (!d) {
@@ -595,7 +615,13 @@ async function startSocket() {
           const saved = await saveInboundMedia(msg, jid, kind)
           if (saved && inboundLog.length) inboundLog[inboundLog.length - 1].media = saved
         }
-        if (msg.imageMessage) parts.push({ text: '(بعتنى صورة)' })
+        if (msg.imageMessage) {
+          const im = await mediaToBase64(msg, 'imageMessage')
+          if (im) {
+            parts.push({ inline_data: { mime_type: im.mimetype, data: im.b64 } })
+            parts.push({ text: (msg.imageMessage.caption || '') + '\n(دي صورة بعتها اللي بيكلمك. حللها وقولله اللي فيها بإيجاز، ولو طلب تعديل قولله تعمل إيه.)' })
+          } else parts.push({ text: '(بعتنى صورة مش قادر أفتحها)' })
+        }
         if (msg.stickerMessage) parts.push({ text: '(بعتنى استيكر)' })
         if (!parts.length) parts.push({ text: '(رسالة مش نصية)' })
         const senderName = (m.pushName || contactMap[jid]?.name || '').trim()
