@@ -233,28 +233,69 @@ function pcmToWav(pcm, sampleRate = 24000, channels = 1, bits = 16) {
   return Buffer.concat([header, pcm])
 }
 
+function splitForTts(text, max = 160) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim()
+  if (!clean) return []
+  const sentences = clean.split(/(?<=[.!؟?،؛:])\s+/).filter(Boolean)
+  const chunks = []
+  let cur = ''
+  for (const sen of sentences) {
+    if ((cur ? cur + ' ' + sen : sen).length <= max) { cur = cur ? cur + ' ' + sen : sen; continue }
+    if (cur) { chunks.push(cur); cur = '' }
+    if (sen.length <= max) { cur = sen; continue }
+    const words = sen.split(' ')
+    let line = ''
+    for (const w of words) {
+      if ((line ? line + ' ' + w : w).length <= max) { line = line ? line + ' ' + w : w; continue }
+      if (line) chunks.push(line)
+      line = w
+    }
+    if (line) cur = line
+  }
+  if (cur) chunks.push(cur)
+  return chunks
+}
+
+async function ttsChunk(text, M) {
+  const r = await fetchT(`https://generativelanguage.googleapis.com/v1beta/models/${M}:generateContent?key=${GEMINI_KEY}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      contents: [{ role: 'user', parts: [{ text }] }],
+      generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } } } }
+    })
+  }, 45000)
+  if (!r.ok) { const t = await r.text(); globalThis.__ttsErr = r.status + ' ' + t.slice(0, 240); log('TTS_HTTP', r.status, t.slice(0, 200)); return null }
+  const d = await r.json()
+  const cand = d?.candidates?.[0]
+  const parts = cand?.content?.parts || []
+  const inline = parts.map(p => p.inlineData || p.inline_data).find(Boolean)
+  if (!inline?.data) { globalThis.__ttsErr = 'no audio part, finishReason=' + (cand?.finishReason || '?'); log('TTS_NO_AUDIO', cand?.finishReason || '?'); return null }
+  const pcm = Buffer.from(inline.data, 'base64')
+  const rate = Number((inline.mimeType || '').match(/rate=(\d+)/)?.[1] || 24000)
+  return { pcm, rate, finish: cand?.finishReason || null }
+}
+
 async function ttsWav(text, model) {
   const M = model || process.env.TTS_MODEL || 'gemini-3.8-flash-tts'
   if (!GEMINI_KEY || !text) return null
   try {
-    const r = await fetchT(`https://generativelanguage.googleapis.com/v1beta/models/${M}:generateContent?key=${GEMINI_KEY}`, {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text }] }],
-        generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } } } }
-      })
-    }, 25000)
-    if (!r.ok) { const t = await r.text(); log('TTS_HTTP', r.status, t.slice(0, 300)); globalThis.__ttsErr = r.status + ' ' + t.slice(0, 300); return null }
+    const chunks = splitForTts(text)
+    if (!chunks.length) return null
+    const bufs = []
+    let rate = 24000
+    for (let i = 0; i < chunks.length; i++) {
+      const r = await ttsChunk(chunks[i], M)
+      if (!r) { log('TTS_CHUNK_FAILED', { i, of: chunks.length, chars: chunks[i].length, err: globalThis.__ttsErr }); if (!bufs.length) return null; break }
+      bufs.push(r.pcm)
+      rate = r.rate
+      log('TTS_CHUNK_OK', { i, of: chunks.length, chars: chunks[i].length, secs: +(r.pcm.length / (rate * 2)).toFixed(2), finish: r.finish })
+    }
+    const pcm = Buffer.concat(bufs)
+    const secs = +(pcm.length / (rate * 2)).toFixed(2)
     globalThis.__ttsErr = null
-    const d = await r.json()
-    const parts = d?.candidates?.[0]?.content?.parts || []
-    const inline = parts.map(p => p.inlineData || p.inline_data).find(Boolean)
-    if (!inline?.data) { log('TTS_NO_AUDIO'); return null }
-    const pcm = Buffer.from(inline.data, 'base64')
-    const rate = Number((inline.mimeType || '').match(/rate=(\d+)/)?.[1] || 24000)
-    log('TTS_OK', { bytes: pcm.length, rate })
+    log('TTS_OK', { chunks: chunks.length, chars: text.length, bytes: pcm.length, rate, secs })
     return pcmToWav(pcm, rate)
-  } catch (e) { log('TTS_FAILED', e.message); return null }
+  } catch (e) { log('TTS_FAILED', e.message); globalThis.__ttsErr = e.message; return null }
 }
 
 const FX_WORDS = /(يورو|دولار|استرليني|إسترليني|ريال|درهم|دينار|سعر الصرف|بكام|بكم|سعر|euro|dollar|usd|eur|gbp|egp)/i
@@ -695,11 +736,21 @@ const server = http.createServer(async (req, res) => {
         return json(200, { status: r.status, tts: names, total: (d.models || []).length, err: d.error ? d.error.message : null })
       } catch (e) { return json(200, { error: e.message }) }
     }
+    if (url.pathname === '/say') {
+      const q = url.searchParams.get('q') || ''
+      if (!q) return json(400, { error: 'q required' })
+      const t0 = Date.now()
+      const answer = await askGemini('say-' + Date.now(), [{ text: q }], { name: '', isFirst: false, owner: true })
+      const wav = answer ? await ttsWav(answer) : null
+      const secs = wav ? +((wav.length - 44) / 48000).toFixed(2) : 0
+      return json(200, { q, answer, answerChars: answer ? answer.length : 0, voiceBytes: wav ? wav.length : 0, secs, chunks: answer ? splitForTts(answer).length : 0, err: wav ? null : globalThis.__ttsErr, ms: Date.now() - t0 })
+    }
     if (url.pathname === '/tts') {
       const q = url.searchParams.get('q') || 'أهلاً بيك، أنا ونيس مساعدك الشخصي'
       const mdl = url.searchParams.get('model') || undefined
       const wav = await ttsWav(q, mdl)
-      return json(200, { ok: !!wav, bytes: wav ? wav.length : 0, model: mdl || process.env.TTS_MODEL || 'gemini-3.8-flash-tts', err: wav ? null : globalThis.__ttsErr })
+      const secs = wav ? +((wav.length - 44) / 48000).toFixed(2) : 0
+      return json(200, { ok: !!wav, bytes: wav ? wav.length : 0, secs, chunks: splitForTts(q).length, chars: q.length, model: mdl || process.env.TTS_MODEL || 'gemini-3.8-flash-tts', err: wav ? null : globalThis.__ttsErr })
     }
     if (url.pathname === '/ask') {
       const q = url.searchParams.get('q') || ''
