@@ -516,13 +516,13 @@ const archGroups = new Set((process.env.ARCHIVE_GROUPS || '').split(',').map(x =
 const groupNames = {}
 let archiveIndex = null
 
-function ghHeaders() {
+function archHeaders() {
   return { 'Authorization': `Bearer ${GH_TOKEN}`, 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json', 'User-Agent': 'wa-bridge' }
 }
 const safe = (t, n = 40) => String(t || '').replace(/[^\p{L}\p{N}._-]+/gu, '_').slice(0, n)
 
 async function ghGetFile(path) {
-  const r = await fetchT(`https://api.github.com/repos/${ARCHIVE_REPO}/contents/${encodeURI(path)}`, { headers: ghHeaders() }, 20000)
+  const r = await fetchT(`https://api.github.com/repos/${ARCHIVE_REPO}/contents/${encodeURI(path)}`, { headers: archHeaders() }, 20000)
   if (!r.ok) return null
   const j = await r.json()
   return { b64: (j.content || '').replace(/\n/g, ''), sha: j.sha, size: j.size }
@@ -533,7 +533,7 @@ async function ghPutFile(path, b64, message) {
   if (cur) sha = cur.sha
   const body = { message, content: b64, branch: 'main' }
   if (sha) body.sha = sha
-  const r = await fetchT(`https://api.github.com/repos/${ARCHIVE_REPO}/contents/${encodeURI(path)}`, { method: 'PUT', headers: ghHeaders(), body: JSON.stringify(body) }, 30000)
+  const r = await fetchT(`https://api.github.com/repos/${ARCHIVE_REPO}/contents/${encodeURI(path)}`, { method: 'PUT', headers: archHeaders(), body: JSON.stringify(body) }, 30000)
   if (!r.ok) { log('GH_PUT_FAILED', path, r.status, (await r.text()).slice(0, 160)); return null }
   return r.json()
 }
