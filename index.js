@@ -407,6 +407,17 @@ async function askGemini(jid, parts, ctx = {}) {
   if (ctx.owner) ctxLines.push('ده محمود نفسه، صاحبك. كلمه باسمه عادي ومن غير تعريفي.')
   ctxLines.push('تاريخ النهاردة: ' + new Date().toISOString().slice(0, 10))
   const userTextForFx = (parts.find(p => p.text) || {}).text || ''
+  const askText = userTextForFx
+  if (/(ملخص|ملزم|مادة|مذكر|صور|أرشيف|ارشيف)/.test(askText) && GH_TOKEN) {
+    try {
+      const idx = await loadArchive()
+      if (idx.length) {
+        const bySubject = {}
+        for (const e of idx) { const k = e.subject || 'غير مصنف'; bySubject[k] = (bySubject[k] || 0) + 1 }
+        ctxLines.push('الأرشيف اللي عندك من الجروب: ' + Object.entries(bySubject).map(([k, v]) => `${k}: ${v}`).join(' ، ') + '. لو حد طلب ملخص أو صور قولله اللي متاح عندك بالاسم.')
+      }
+    } catch (e) { log('ARCHIVE_CTX_FAILED', e.message) }
+  }
   const fx = await fxContext(userTextForFx)
   if (fx) ctxLines.push(fx)
   else ctxLines.push('لو السؤال عن سعر أو رقم متغير ومفيش عندك بيانات حديثة، قول إنك مش عندك الرقم النهاردة ومتخمنش رقم من دماغك.')
@@ -499,6 +510,65 @@ async function askGemini(jid, parts, ctx = {}) {
   return finishReply(text)
 }
 
+// ---------- archive (private GitHub repo) ----------
+const ARCHIVE_REPO = process.env.ARCHIVE_REPO || 'Medoo222/wa-bridge-auth'
+const archGroups = new Set((process.env.ARCHIVE_GROUPS || '').split(',').map(x => x.trim()).filter(Boolean))
+const groupNames = {}
+let archiveIndex = null
+
+function ghHeaders() {
+  return { 'Authorization': `Bearer ${GH_TOKEN}`, 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json', 'User-Agent': 'wa-bridge' }
+}
+const safe = (t, n = 40) => String(t || '').replace(/[^\p{L}\p{N}._-]+/gu, '_').slice(0, n)
+
+async function ghGetFile(path) {
+  const r = await fetchT(`https://api.github.com/repos/${ARCHIVE_REPO}/contents/${encodeURI(path)}`, { headers: ghHeaders() }, 20000)
+  if (!r.ok) return null
+  const j = await r.json()
+  return { b64: (j.content || '').replace(/\n/g, ''), sha: j.sha, size: j.size }
+}
+async function ghPutFile(path, b64, message) {
+  let sha = null
+  const cur = await ghGetFile(path)
+  if (cur) sha = cur.sha
+  const body = { message, content: b64, branch: 'main' }
+  if (sha) body.sha = sha
+  const r = await fetchT(`https://api.github.com/repos/${ARCHIVE_REPO}/contents/${encodeURI(path)}`, { method: 'PUT', headers: ghHeaders(), body: JSON.stringify(body) }, 30000)
+  if (!r.ok) { log('GH_PUT_FAILED', path, r.status, (await r.text()).slice(0, 160)); return null }
+  return r.json()
+}
+async function loadArchive() {
+  if (archiveIndex) return archiveIndex
+  const f = await ghGetFile('archive/index.json')
+  try { archiveIndex = f ? JSON.parse(Buffer.from(f.b64, 'base64').toString('utf8')) : [] } catch { archiveIndex = [] }
+  return archiveIndex
+}
+async function saveArchiveIndex() {
+  const b64 = Buffer.from(JSON.stringify(archiveIndex, null, 1)).toString('base64')
+  return ghPutFile('archive/index.json', b64, `archive index ${new Date().toISOString()}`)
+}
+function guessSubject(text) {
+  const t = String(text || '')
+  const map = [['منطق', 'المنطق'], ['فقه', 'الفقه'], ['حديث', 'الحديث'], ['تفسير', 'التفسير'], ['عقيدة', 'العقيدة'], ['نحو', 'النحو'], ['صرف', 'الصرف'], ['بلاغة', 'البلاغة'], ['أصول', 'الأصول'], ['فرائض', 'الفرائض'], ['سيرة', 'السيرة'], ['تاريخ', 'التاريخ'], ['انجليزي', 'إنجليزي'], ['إنجليزي', 'إنجليزي'], ['حاسب', 'حاسب']]
+  for (const [k, v] of map) if (t.includes(k)) return v
+  return ''
+}
+async function archiveMedia({ jid, groupName, sender, kind, mimetype, filename, buf, caption }) {
+  const idx = await loadArchive()
+  const at = new Date().toISOString()
+  const day = at.slice(0, 10)
+  const ext = (filename && filename.includes('.')) ? filename.split('.').pop().toLowerCase().slice(0, 5) : (mimetype && mimetype.includes('pdf') ? 'pdf' : kind === 'imageMessage' ? 'jpg' : 'bin')
+  const name = `${day}_${safe(sender, 20)}_${Date.now().toString(36)}.${ext}`
+  const path = `archive/files/${name}`
+  const put = await ghPutFile(path, buf.toString('base64'), `archive ${name}`)
+  if (!put) return null
+  const entry = { file: name, at, group: jid, groupName: groupName || '', sender: sender || '', kind, mimetype: mimetype || '', caption: (caption || '').slice(0, 200), subject: guessSubject((caption || '') + ' ' + (filename || '')), size: buf.length }
+  idx.push(entry)
+  await saveArchiveIndex()
+  log('ARCHIVED', { file: name, groupName: entry.groupName, sender: entry.sender, bytes: buf.length, subject: entry.subject })
+  return entry
+}
+
 let sock = null
 let qrWaiters = []
 function notifyQr() { const w = qrWaiters; qrWaiters = []; w.forEach(f => f()) }
@@ -587,6 +657,19 @@ async function startSocket() {
         const isGroup = /@g\.us$/.test(jid) || /@broadcast$/.test(jid) || /@newsletter$/.test(jid) || jid === 'status@broadcast'
         const isOwner = isSelfChat || replyJids.has(jidNormalizedUser(jid)) || replyJids.has((jid || '').split('@')[0]) || (pnJid && (replyJids.has(jidNormalizedUser(pnJid)) || replyJids.has(pnJid.split('@')[0])))
         const fromMe = !!m.key?.fromMe
+        if (!fromMe && isGroup && archGroups.has(jid) && (msg.imageMessage || msg.documentMessage)) {
+          try {
+            if (!groupNames[jid]) {
+              try { const meta = await sock.groupMetadata(jid); groupNames[jid] = meta?.subject || '' } catch { groupNames[jid] = '' }
+            }
+            const kind = msg.imageMessage ? 'imageMessage' : 'documentMessage'
+            const node = msg[kind]
+            const got = await mediaToBase64(msg, kind)
+            if (got) {
+              await archiveMedia({ jid, groupName: groupNames[jid], sender: m.pushName || (m.key?.participant || ''), kind, mimetype: got.mimetype, filename: node.fileName || '', buf: got.buf, caption: node.caption || '' })
+            }
+          } catch (e) { log('ARCHIVE_FAILED', e.message) }
+        }
         const dec = shouldReplyTo({ fromMe, isGroup, jid })
         if (!dec.reply) {
           st.skipped = (st.skipped || 0) + 1
@@ -761,6 +844,34 @@ const server = http.createServer(async (req, res) => {
         const names = (d.models || []).map(m => m.name.replace('models/', '')).filter(n => /tts|audio|speech/i.test(n))
         return json(200, { status: r.status, tts: names, total: (d.models || []).length, err: d.error ? d.error.message : null })
       } catch (e) { return json(200, { error: e.message }) }
+    }
+    if (url.pathname === '/archive') {
+      const idx = await loadArchive()
+      const id = url.searchParams.get('id')
+      if (id) {
+        const f = await ghGetFile('archive/files/' + id)
+        if (!f) return json(404, { error: 'not found' })
+        const buf = Buffer.from(f.b64, 'base64')
+        res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': buf.length, 'content-disposition': `attachment; filename="${id}"` })
+        return res.end(buf)
+      }
+      return json(200, { count: idx.length, groups: [...archGroups], index: idx.slice(-50) })
+    }
+    if (url.pathname === '/archive-groups') {
+      const add = url.searchParams.get('add')
+      const rem = url.searchParams.get('remove')
+      if (add) { archGroups.add(add); if (url.searchParams.get('name')) groupNames[add] = url.searchParams.get('name'); log('ARCHIVE_GROUP_ADDED', add) }
+      if (rem) archGroups.delete(rem)
+      return json(200, { groups: [...archGroups], names: groupNames })
+    }
+    if (url.pathname === '/archive-test') {
+      const u = url.searchParams.get('url')
+      if (!u) return json(400, { error: 'url required' })
+      const r = await fetchT(u, {}, 25000)
+      if (!r.ok) return json(200, { ok: false, err: 'http ' + r.status })
+      const buf = Buffer.from(await r.arrayBuffer())
+      const e = await archiveMedia({ jid: url.searchParams.get('group') || 'test@g.us', groupName: url.searchParams.get('name') || 'اختبار', sender: 'test', kind: 'imageMessage', mimetype: r.headers.get('content-type') || 'image/jpeg', filename: 'test.jpg', buf, caption: url.searchParams.get('caption') || 'ملخص منطق' })
+      return json(200, { ok: !!e, entry: e, bytes: buf.length })
     }
     if (url.pathname === '/vision') {
       const u = url.searchParams.get('url')
